@@ -44,6 +44,7 @@ import java.util.function.Consumer;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.codelibs.fess.Constants;
+import org.codelibs.fess.app.service.FailureUrlService;
 import org.codelibs.fess.crawler.exception.CrawlingAccessException;
 import org.codelibs.fess.crawler.filter.UrlFilter;
 import org.codelibs.fess.crawler.extractor.ExtractorFactory;
@@ -54,7 +55,9 @@ import org.codelibs.fess.helper.CrawlerStatsHelper;
 import org.codelibs.fess.helper.CrawlerStatsHelper.StatsKeyObject;
 import org.codelibs.fess.helper.FileTypeHelper;
 import org.codelibs.fess.helper.SystemHelper;
+import org.codelibs.fess.opensearch.config.exentity.CrawlingConfig;
 import org.codelibs.fess.opensearch.config.exentity.DataConfig;
+import org.codelibs.fess.opensearch.config.exentity.FailureUrl;
 import org.codelibs.fess.script.ScriptEngineFactory;
 import org.codelibs.fess.util.ComponentUtil;
 import org.codelibs.fess.ds.box.UnitDsTestCase;
@@ -1013,6 +1016,42 @@ public class BoxDataStoreTest extends UnitDsTestCase {
         assertEquals("a degraded folder document must still be indexed, not dropped", 1, stored.size());
         assertFalse("a degraded outcome must release the claim so a later collaborator can retry", crawledIds.contains(folderKey));
         assertEquals("releaseCrawled must be called for the degraded folder", List.of(folderKey), recordingStore.releasedIds);
+    }
+
+    @Test
+    public void test_storeItem_logsTheItemOfAFailureAndNoneOfItsValues() {
+        ComponentUtil.register(new SystemHelper(), "systemHelper");
+        final CrawlerStatsHelper crawlerStatsHelper = new CrawlerStatsHelper();
+        crawlerStatsHelper.init();
+        ComponentUtil.register(crawlerStatsHelper, "crawlerStatsHelper");
+        ComponentUtil.register(new FailureUrlService() {
+            @Override
+            public FailureUrl store(final CrawlingConfig crawlingConfig, final String errorName, final String url, final Throwable e) {
+                return null;
+            }
+        }, FailureUrlService.class.getCanonicalName());
+
+        for (final RuntimeException failure : List.of(new IllegalStateException("rejected"),
+                new CrawlingAccessException("not accessible"))) {
+            final IndexUpdateCallback callback = new TestCallback() {
+                @Override
+                void test(final DataStoreParams p, final Map<String, Object> dataMap) {
+                    assertEquals("SECRET-MARKER", dataMap.get("content"));
+                    throw failure;
+                }
+            };
+            final List<String> warnings = new ArrayList<>();
+            final BoxClientTest.CapturingAppender appender = BoxClientTest.CapturingAppender.attachTo(BoxDataStore.class, warnings);
+            try {
+                dataStore.storeItem(new DataConfig(), callback, new DataStoreParams(), new HashMap<>(), Map.of("content", "SECRET-MARKER"),
+                        ConcurrentHashMap.newKeySet(), "12345", BoxDataStore.itemKey(BoxClient.ITEM_TYPE_FILE, "12345"),
+                        (helper, statsKey, quality) -> new HashMap<>());
+            } finally {
+                appender.detach();
+            }
+
+            assertEquals(List.of("Crawling Access Exception at : file:12345"), warnings);
+        }
     }
 
     // --- crawlFolder: the wiring shared by crawlUserFolders (per user) and crawlRootFolder ---
