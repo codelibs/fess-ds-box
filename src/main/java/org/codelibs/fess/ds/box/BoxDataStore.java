@@ -677,7 +677,7 @@ public class BoxDataStore extends AbstractDataStore {
             }
         } catch (final CrawlingAccessException e) {
             releaseCrawled(crawledIds, itemKey);
-            logger.warn("Crawling Access Exception at : {}", dataMap, e);
+            logger.warn("Crawling Access Exception at : {}", itemKey, e);
 
             Throwable target = e;
             if (target instanceof MultipleCrawlingAccessException) {
@@ -700,7 +700,7 @@ public class BoxDataStore extends AbstractDataStore {
             crawlerStatsHelper.record(statsKey, StatsAction.ACCESS_EXCEPTION);
         } catch (final Throwable t) {
             releaseCrawled(crawledIds, itemKey);
-            logger.warn("Crawling Access Exception at : {}", dataMap, t);
+            logger.warn("Crawling Access Exception at : {}", itemKey, t);
             final FailureUrlService failureUrlService = ComponentUtil.getComponent(FailureUrlService.class);
             failureUrlService.store(dataConfig, t.getClass().getCanonicalName(), "", t);
             crawlerStatsHelper.record(statsKey, StatsAction.EXCEPTION);
