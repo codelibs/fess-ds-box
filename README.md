@@ -16,7 +16,7 @@ See [Maven Repository](https://maven.codelibs.org/release/org/codelibs/fess/fess
 ## Installation
 
 1. Download fess-ds-box-X.X.X.jar
-2. Copy fess-ds-box-X.X.X.jar to $FESS\_HOME/app/WEB-INF/lib or /usr/share/fess/app/WEB-INF/lib
+2. Copy fess-ds-box-X.X.X.jar to $FESS\_HOME/app/WEB-INF/plugin or /usr/share/fess/app/WEB-INF/plugin
 
 ## Getting Started
 
