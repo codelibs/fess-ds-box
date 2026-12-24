@@ -343,6 +343,7 @@ public class BoxDataStore extends AbstractDataStore {
         if (logger.isDebugEnabled()) {
             logger.debug("box config: {}", config);
         }
+        warnIfRolesNotEffective(scriptMap, defaultDataMap);
 
         try (final BoxClient client = createClient(paramMap)) {
             final String rootFolderId = paramMap.getAsString(ROOT_FOLDER_ID_PARAM, StringUtil.EMPTY).trim();
@@ -351,6 +352,31 @@ public class BoxDataStore extends AbstractDataStore {
             } else {
                 crawlUserFolders(dataConfig, callback, config, paramMap, scriptMap, defaultDataMap, client);
             }
+        }
+    }
+
+    /**
+     * Warns, once per crawl, about a crawl config whose Box roles will not restrict search results:
+     * a guest role among its Permissions, or no script applying the roles to the document.
+     *
+     * @param scriptMap the script mapping
+     * @param defaultDataMap the default data map
+     */
+    private void warnIfRolesNotEffective(final Map<String, String> scriptMap, final Map<String, Object> defaultDataMap) {
+        final List<String> guestRoles = getBaseRoles(defaultDataMap).stream()
+                .filter(role -> ComponentUtil.getFessConfig().getSearchGuestRoleList().contains(role))
+                .toList();
+        final String roleField = ComponentUtil.getFessConfig().getIndexFieldRole();
+        final String roleScript = scriptMap.get(roleField);
+        // the configured Permissions reach a document through file.roles, or when no script replaces them
+        if (!guestRoles.isEmpty() && (roleScript == null || roleScript.contains("file.roles"))) {
+            logger.warn("The Permissions of this crawl config contain the guest role(s) {}, which the documents keep, so every "
+                    + "item, private ones included, is searchable by anyone, anonymous users included. Remove {role}guest from the "
+                    + "Permissions of the crawl config.", guestRoles);
+        }
+        if (roleScript == null) {
+            logger.warn("The scripts of this crawl config have no '{}' entry, so the Box collaboration roles are never applied to "
+                    + "documents. Add {}=file.roles to the scripts.", roleField, roleField);
         }
     }
 
