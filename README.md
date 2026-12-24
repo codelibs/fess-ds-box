@@ -113,6 +113,13 @@ company_shared_link_role={role}employee
 role=file.roles
 ```
 
+Both of these are needed for the Box roles to restrict anything, and the crawl logs a WARN when
+one is missing:
+
+- the scripts contain `role=file.roles`;
+- the crawl config's **Permissions** field does not contain `{role}guest`. The admin UI pre-fills
+  it, it is added to `file.roles`, and every anonymous searcher holds it.
+
 `file.roles` merges the item's own accepted collaborations with those inherited from every
 ancestor folder, the item's owner, `default_permissions` (added to every document regardless of
 collaborations), and `company_shared_link_role` (added only when the item's shared link is set to

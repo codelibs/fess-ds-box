@@ -41,6 +41,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
 
+import org.apache.logging.log4j.Level;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.codelibs.fess.Constants;
@@ -54,6 +55,7 @@ import org.codelibs.fess.entity.DataStoreParams;
 import org.codelibs.fess.helper.CrawlerStatsHelper;
 import org.codelibs.fess.helper.CrawlerStatsHelper.StatsKeyObject;
 import org.codelibs.fess.helper.FileTypeHelper;
+import org.codelibs.fess.helper.PermissionHelper;
 import org.codelibs.fess.helper.SystemHelper;
 import org.codelibs.fess.opensearch.config.exentity.CrawlingConfig;
 import org.codelibs.fess.opensearch.config.exentity.DataConfig;
@@ -1755,4 +1757,58 @@ public class BoxDataStoreTest extends UnitDsTestCase {
         }
     }
 
+    // --- warnings about permissions that will not take effect ---
+
+    @Test
+    public void test_storeData_guestRoleInDataConfig_warnsOnce() {
+        final List<String> warnings = permissionWarnings(Map.of("role", "file.roles"), "Rguest");
+
+        assertEquals(1, warnings.size());
+        assertTrue(warnings.get(0), warnings.get(0).contains("Remove {role}guest"));
+    }
+
+    @Test
+    public void test_storeData_noRoleScript_warnsOnce() {
+        final List<String> warnings = permissionWarnings(Map.of("title", "file.name"), "Radmin");
+
+        assertEquals(1, warnings.size());
+        assertTrue(warnings.get(0), warnings.get(0).contains("role=file.roles"));
+    }
+
+    @Test
+    public void test_storeData_roleScriptAndRestrictedDataConfig_noWarning() {
+        assertEquals(List.of(), permissionWarnings(Map.of("role", "file.roles"), "Radmin"));
+    }
+
+    @Test
+    public void test_storeData_roleScriptWithoutFileRoles_noGuestWarning() {
+        assertEquals(List.of(), permissionWarnings(Map.of("role", "file.api.collaborationRoles"), "Rguest"));
+    }
+
+    /** Crawls an empty root folder and returns the data store's WARN messages about search permissions. */
+    private List<String> permissionWarnings(final Map<String, String> scriptMap, final String dataConfigRole) {
+        final SystemHelper helper = new SystemHelper();
+        ComponentUtil.register(helper, "systemHelper");
+        ComponentUtil.register(new PermissionHelper() {
+            {
+                this.systemHelper = helper;
+            }
+        }, "permissionHelper");
+        final DataStoreParams paramMap = new DataStoreParams();
+        paramMap.put("root_folder_id", "999");
+        final Map<String, Object> defaultDataMap = new HashMap<>();
+        defaultDataMap.put(ComponentUtil.getFessConfig().getIndexFieldRole(), new ArrayList<>(List.of(dataConfigRole)));
+
+        final TestLogAppender log = TestLogAppender.attachTo(BoxDataStore.class);
+        try {
+            new DispatchTestBoxDataStore(new RecordingGetFilesBoxClient()).storeData(new DataConfig(), new TestCallback() {
+                @Override
+                void test(final DataStoreParams p, final Map<String, Object> dataMap) {
+                }
+            }, paramMap, scriptMap, defaultDataMap);
+            return log.messagesAt(Level.WARN).stream().filter(m -> m.contains("role")).toList();
+        } finally {
+            log.detach();
+        }
+    }
 }
