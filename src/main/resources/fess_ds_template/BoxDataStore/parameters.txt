@@ -1,0 +1,7 @@
+client_id=
+client_secret=
+public_key_id=
+private_key=
+passphrase=
+enterprise_id=
+default_permissions=
