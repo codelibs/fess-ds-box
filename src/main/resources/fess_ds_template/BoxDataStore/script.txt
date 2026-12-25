@@ -1,0 +1,10 @@
+url=file.url
+title=file.name
+content=file.contents
+mimetype=file.mimetype
+filetype=file.filetype
+filename=file.name
+content_length=file.size
+created=file.created_at
+last_modified=file.modified_at
+role=file.roles
