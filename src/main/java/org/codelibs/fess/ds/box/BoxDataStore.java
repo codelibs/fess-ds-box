@@ -50,6 +50,7 @@ import org.codelibs.fess.ds.AbstractDataStore;
 import org.codelibs.fess.ds.callback.IndexUpdateCallback;
 import org.codelibs.fess.entity.DataStoreParams;
 import org.codelibs.fess.exception.DataStoreCrawlingException;
+import org.codelibs.fess.exception.DataStoreException;
 import org.codelibs.fess.helper.CrawlerStatsHelper;
 import org.codelibs.fess.helper.CrawlerStatsHelper.StatsAction;
 import org.codelibs.fess.helper.CrawlerStatsHelper.StatsKeyObject;
@@ -405,6 +406,7 @@ public class BoxDataStore extends AbstractDataStore {
         // queued when one user's crawl ran long was dropped by shutdownNow() without a log line.
         final ExecutorService executorService = newFixedThreadPool(getNumberOfThreads(paramMap));
         final Set<String> crawledIds = ConcurrentHashMap.newKeySet();
+        final List<String> failedUserIds = new ArrayList<>();
         try {
             client.getUsers(filterTerm, info -> {
                 if (!alive) {
@@ -418,15 +420,28 @@ public class BoxDataStore extends AbstractDataStore {
                 if (logger.isDebugEnabled()) {
                     logger.debug("crawling by {}", userId);
                 }
-                // Each user gets its own connection. asUser() used to mutate the shared
-                // connection while a previous user's worker threads could still be running,
-                // risking a request issued under the wrong identity.
-                final BoxClient userClient = client.forUser(userId);
-                crawlFolder(dataConfig, callback, config, paramMap, scriptMap, defaultDataMap, userClient, userClient.getRootFolder(),
-                        aclResolver, crawledIds, executorService, readInterval);
+                try {
+                    // Each user gets its own connection. asUser() used to mutate the shared
+                    // connection while a previous user's worker threads could still be running,
+                    // risking a request issued under the wrong identity.
+                    final BoxClient userClient = client.forUser(userId);
+                    crawlFolder(dataConfig, callback, config, paramMap, scriptMap, defaultDataMap, userClient, userClient.getRootFolder(),
+                            aclResolver, crawledIds, executorService, readInterval);
+                } catch (final InterruptedRuntimeException e) {
+                    throw e;
+                } catch (final Exception e) {
+                    logger.warn("Failed to crawl the folders of user {}.", userId, e);
+                    ComponentUtil.getComponent(FailureUrlService.class)
+                            .store(dataConfig, e.getClass().getCanonicalName(), getName() + ":user:" + userId, e);
+                    failedUserIds.add(userId);
+                }
             });
         } finally {
             shutdownAndAwait(executorService, config.awaitTimeout);
+        }
+        // Fess keeps the documents of the previous crawls only when storeData does not return normally.
+        if (!failedUserIds.isEmpty()) {
+            throw new DataStoreException("Failed to crawl " + failedUserIds.size() + " user(s). See the failure URLs of this data config.");
         }
     }
 

@@ -15,6 +15,8 @@
  */
 package org.codelibs.fess.ds.box;
 
+import static org.junit.jupiter.api.Assertions.assertThrows;
+
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInfo;
 
@@ -44,6 +46,7 @@ import java.util.function.Consumer;
 import org.apache.logging.log4j.Level;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
+import org.codelibs.core.exception.InterruptedRuntimeException;
 import org.codelibs.fess.Constants;
 import org.codelibs.fess.app.service.FailureUrlService;
 import org.codelibs.fess.crawler.exception.CrawlingAccessException;
@@ -52,6 +55,7 @@ import org.codelibs.fess.crawler.extractor.ExtractorFactory;
 import org.codelibs.fess.crawler.extractor.impl.TikaExtractor;
 import org.codelibs.fess.ds.callback.IndexUpdateCallback;
 import org.codelibs.fess.entity.DataStoreParams;
+import org.codelibs.fess.exception.DataStoreException;
 import org.codelibs.fess.helper.CrawlerStatsHelper;
 import org.codelibs.fess.helper.CrawlerStatsHelper.StatsKeyObject;
 import org.codelibs.fess.helper.FileTypeHelper;
@@ -64,6 +68,7 @@ import org.codelibs.fess.script.ScriptEngineFactory;
 import org.codelibs.fess.util.ComponentUtil;
 import org.codelibs.fess.ds.box.UnitDsTestCase;
 
+import com.box.sdk.BoxAPIException;
 import com.box.sdk.BoxCollaboration;
 import com.box.sdk.BoxFile;
 import com.box.sdk.BoxFolder;
@@ -1260,6 +1265,78 @@ public class BoxDataStoreTest extends UnitDsTestCase {
         assertEquals("a stop request must skip every user's crawl", List.of(), store.crawlFolderIds);
     }
 
+    // --- crawlUserFolders: one failing user must not cost the others ---
+
+    @Test
+    public void test_storeData_userAuthenticationFails_othersAreIndexedAndTheCrawlFails() {
+        assertOneFailingUserIsSkipped(new FailingUserBoxClient("u2", null));
+    }
+
+    @Test
+    public void test_storeData_userFolderListingFails_othersAreIndexedAndTheCrawlFails() {
+        assertOneFailingUserIsSkipped(new FailingUserBoxClient(null, "u2"));
+    }
+
+    @Test
+    public void test_storeData_interruptedWhileCrawlingAUser_stopsInsteadOfGoingOn() {
+        final FailingUserBoxClient client = new FailingUserBoxClient("u2", null) {
+            @Override
+            RuntimeException failure() {
+                return new InterruptedRuntimeException(new InterruptedException());
+            }
+        };
+
+        assertThrows(InterruptedRuntimeException.class,
+                () -> new DispatchTestBoxDataStore(client).storeData(new DataConfig(), new TestCallback() {
+                    @Override
+                    void test(final DataStoreParams p, final Map<String, Object> dataMap) {
+                    }
+                }, new DataStoreParams(), new HashMap<>(), new HashMap<>()));
+        assertEquals("u3 must not be impersonated after an interrupt", List.of("u1", "u2"), client.forUserCalls);
+    }
+
+    /** Crawls three users of which u2 fails. */
+    private void assertOneFailingUserIsSkipped(final FailingUserBoxClient client) {
+        ComponentUtil.register(new SystemHelper(), "systemHelper");
+        final CrawlerStatsHelper crawlerStatsHelper = new CrawlerStatsHelper();
+        crawlerStatsHelper.init();
+        ComponentUtil.register(crawlerStatsHelper, "crawlerStatsHelper");
+        ComponentUtil.register(new FileTypeHelper(), "fileTypeHelper");
+        final List<String> failureUrls = new ArrayList<>();
+        ComponentUtil.register(new FailureUrlService() {
+            @Override
+            public FailureUrl store(final CrawlingConfig crawlingConfig, final String errorName, final String url, final Throwable e) {
+                failureUrls.add(url);
+                return null;
+            }
+        }, FailureUrlService.class.getCanonicalName());
+
+        final List<Object> indexed = new ArrayList<>();
+        final BoxDataStore store = new DispatchTestBoxDataStore(client) {
+            @Override
+            protected String getFileMimeType(final BoxFile.Info info) {
+                return "text/plain";
+            }
+
+            @Override
+            protected String getFileContents(final BoxClient boxClient, final BoxFile file, final BoxFile.Info info,
+                    final String downloadURL, final String mimeType, final boolean ignoreError, final DocumentQuality quality) {
+                return "text";
+            }
+        };
+
+        final DataStoreException e = assertThrows(DataStoreException.class, () -> store.storeData(new DataConfig(), new TestCallback() {
+            @Override
+            void test(final DataStoreParams p, final Map<String, Object> dataMap) {
+                indexed.add(((Map<?, ?>) dataMap.get("title")).get("name"));
+            }
+        }, new DataStoreParams(), Map.of("title", "file"), new HashMap<>()));
+
+        assertTrue(e.getMessage(), e.getMessage().contains("1 user(s)"));
+        assertEquals("the users before and after the failing one must be indexed", List.of("u1.txt", "u3.txt"), indexed);
+        assertEquals(List.of("Box:user:u2"), failureUrls);
+    }
+
     // --- crawlRootFolder / storeData: the root_folder_id dispatch ---
 
     @Test
@@ -1646,6 +1723,53 @@ public class BoxDataStoreTest extends UnitDsTestCase {
             final BoxClient userClient = new UserRootBoxClient(userId);
             userClients.put(userId, userClient);
             return userClient;
+        }
+    }
+
+    /**
+     * A service-account {@link BoxClient} with three users, each owning one file, where one user can fail at
+     * impersonation and one at the folder listing.
+     */
+    static class FailingUserBoxClient extends MockBoxClient {
+        final List<String> forUserCalls = new ArrayList<>();
+        private final String failingForUser;
+        private final String failingListing;
+
+        FailingUserBoxClient(final String failingForUser, final String failingListing) {
+            this.failingForUser = failingForUser;
+            this.failingListing = failingListing;
+        }
+
+        RuntimeException failure() {
+            return new BoxAPIException("simulated failure", 403, "");
+        }
+
+        @Override
+        public void getUsers(final String filterTerm, final Consumer<BoxUser.Info> consumer) {
+            for (final String id : List.of("u1", "u2", "u3")) {
+                consumer.accept(new BoxUser(null, id).new Info("{\"type\":\"user\",\"id\":\"" + id + "\"}"));
+            }
+        }
+
+        @Override
+        public BoxClient forUser(final String userId) {
+            forUserCalls.add(userId);
+            if (userId.equals(failingForUser)) {
+                throw failure();
+            }
+            return new UserRootBoxClient(userId) {
+                @Override
+                public void getFiles(final BoxFolder folder, final String[] fields, final Consumer<BoxFile> fileConsumer,
+                        final Consumer<BoxFolder> folderConsumer) {
+                    if (userId.equals(failingListing)) {
+                        throw failure();
+                    }
+                    fileConsumer.accept(new FakeBoxFile("file-" + userId,
+                            "{\"type\":\"file\",\"id\":\"file-" + userId + "\",\"name\":\"" + userId
+                                    + ".txt\",\"size\":100,\"has_collaborations\":false,"
+                                    + "\"path_collection\":{\"total_count\":0,\"entries\":[]}}"));
+                }
+            };
         }
     }
 
