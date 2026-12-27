@@ -17,6 +17,8 @@ package org.codelibs.fess.ds.box;
 
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.ThreadPoolExecutor;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInfo;
 
@@ -1335,6 +1337,77 @@ public class BoxDataStoreTest extends UnitDsTestCase {
         assertTrue(e.getMessage(), e.getMessage().contains("1 user(s)"));
         assertEquals("the users before and after the failing one must be indexed", List.of("u1.txt", "u3.txt"), indexed);
         assertEquals(List.of("Box:user:u2"), failureUrls);
+    }
+
+    // --- storeData: the workers must finish for the crawl to succeed ---
+
+    @Test
+    public void test_storeData_userCrawlNotFinishedInTime_theCrawlFails() {
+        assertTimedOutCrawlFails(new TwoUserBoxClient(), new DataStoreParams());
+    }
+
+    @Test
+    public void test_storeData_rootFolderCrawlNotFinishedInTime_theCrawlFails() {
+        final DataStoreParams paramMap = new DataStoreParams();
+        paramMap.put("root_folder_id", "100");
+        assertTimedOutCrawlFails(new RecordingGetFilesBoxClient(), paramMap);
+    }
+
+    @Test
+    public void test_storeData_notFinishedInTime_doesNotMaskAnEarlierFailure() {
+        final IllegalStateException failure = new IllegalStateException("listing failed");
+        final MockBoxClient client = new MockBoxClient() {
+            @Override
+            public void getUsers(final String filterTerm, final Consumer<BoxUser.Info> consumer) {
+                throw failure;
+            }
+        };
+
+        final IllegalStateException e = assertThrows(IllegalStateException.class,
+                () -> new TimedOutBoxDataStore(client).storeData(new DataConfig(), new TestCallback() {
+                    @Override
+                    void test(final DataStoreParams p, final Map<String, Object> dataMap) {
+                    }
+                }, new DataStoreParams(), new HashMap<>(), new HashMap<>()));
+
+        assertSame(failure, e);
+    }
+
+    private void assertTimedOutCrawlFails(final BoxClient client, final DataStoreParams paramMap) {
+        final DataStoreException e = assertThrows(DataStoreException.class,
+                () -> new TimedOutBoxDataStore(client).storeData(new DataConfig(), new TestCallback() {
+                    @Override
+                    void test(final DataStoreParams p, final Map<String, Object> dataMap) {
+                    }
+                }, paramMap, new HashMap<>(), new HashMap<>()));
+
+        assertTrue(e.getMessage(), e.getMessage().contains("did not finish"));
+    }
+
+    /** A BoxDataStore that walks no folder and whose workers never finish in time. */
+    static class TimedOutBoxDataStore extends DispatchTestBoxDataStore {
+        TimedOutBoxDataStore(final BoxClient client) {
+            super(client);
+        }
+
+        @Override
+        protected ExecutorService newFixedThreadPool(final int nThreads) {
+            return new ThreadPoolExecutor(nThreads, nThreads, 0L, TimeUnit.MILLISECONDS, new LinkedBlockingQueue<>(nThreads),
+                    new ThreadPoolExecutor.CallerRunsPolicy()) {
+                @Override
+                public boolean awaitTermination(final long timeout, final TimeUnit unit) {
+                    return false;
+                }
+            };
+        }
+
+        @Override
+        protected void crawlFolder(final DataConfig dataConfig, final IndexUpdateCallback callback, final Config config,
+                final DataStoreParams paramMap, final Map<String, String> scriptMap, final Map<String, Object> defaultDataMap,
+                final BoxClient client, final BoxFolder rootFolder, final BoxAclResolver aclResolver, final Set<String> crawledIds,
+                final ExecutorService executorService, final long readInterval) {
+            // no items
+        }
     }
 
     // --- crawlRootFolder / storeData: the root_folder_id dispatch ---

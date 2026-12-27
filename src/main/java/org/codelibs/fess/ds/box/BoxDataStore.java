@@ -407,6 +407,7 @@ public class BoxDataStore extends AbstractDataStore {
         final ExecutorService executorService = newFixedThreadPool(getNumberOfThreads(paramMap));
         final Set<String> crawledIds = ConcurrentHashMap.newKeySet();
         final List<String> failedUserIds = new ArrayList<>();
+        final boolean finished;
         try {
             client.getUsers(filterTerm, info -> {
                 if (!alive) {
@@ -437,12 +438,13 @@ public class BoxDataStore extends AbstractDataStore {
                 }
             });
         } finally {
-            shutdownAndAwait(executorService, config.awaitTimeout);
+            finished = shutdownAndAwait(executorService, config.awaitTimeout);
         }
         // Fess keeps the documents of the previous crawls only when storeData does not return normally.
         if (!failedUserIds.isEmpty()) {
             throw new DataStoreException("Failed to crawl " + failedUserIds.size() + " user(s). See the failure URLs of this data config.");
         }
+        checkFinished(finished, config.awaitTimeout);
     }
 
     /**
@@ -474,12 +476,14 @@ public class BoxDataStore extends AbstractDataStore {
         final BoxAclResolver aclResolver = new BoxAclResolver(config.defaultPermissions, config.companySharedLinkRole);
         final ExecutorService executorService = newFixedThreadPool(getNumberOfThreads(paramMap));
         final Set<String> crawledIds = ConcurrentHashMap.newKeySet();
+        final boolean finished;
         try {
             crawlFolder(dataConfig, callback, config, paramMap, scriptMap, defaultDataMap, client, client.getFolder(rootFolderId),
                     aclResolver, crawledIds, executorService, readInterval);
         } finally {
-            shutdownAndAwait(executorService, config.awaitTimeout);
+            finished = shutdownAndAwait(executorService, config.awaitTimeout);
         }
+        checkFinished(finished, config.awaitTimeout);
     }
 
     /**
@@ -566,8 +570,9 @@ public class BoxDataStore extends AbstractDataStore {
      *
      * @param executorService the executor to shut down
      * @param awaitTimeoutSeconds how long to wait for queued work to finish
+     * @return false if the executor did not finish in time and was force-shut-down
      */
-    protected void shutdownAndAwait(final ExecutorService executorService, final long awaitTimeoutSeconds) {
+    protected boolean shutdownAndAwait(final ExecutorService executorService, final long awaitTimeoutSeconds) {
         if (logger.isDebugEnabled()) {
             logger.debug("shutting down executor..");
         }
@@ -582,10 +587,28 @@ public class BoxDataStore extends AbstractDataStore {
                         "The crawler did not finish within {} seconds. {} queued-but-unstarted item(s) were dropped, and any "
                                 + "item(s) still being processed were interrupted. Increase {} if this happens regularly.",
                         awaitTimeoutSeconds, pending.size(), THREAD_POOL_AWAIT_TIMEOUT);
+                return false;
             }
+            return true;
         } catch (final InterruptedException e) {
             executorService.shutdownNow();
             throw new InterruptedRuntimeException(e);
+        }
+    }
+
+    /**
+     * Fails the crawl if its executor did not finish in time: returning normally would let Fess remove the documents of the
+     * dropped items. This is not done by {@link #shutdownAndAwait}, which runs in a finally block and must not replace an
+     * exception already being thrown.
+     *
+     * @param finished the result of {@link #shutdownAndAwait}
+     * @param awaitTimeoutSeconds how long the crawl waited
+     * @throws DataStoreException if the executor did not finish in time
+     */
+    private void checkFinished(final boolean finished, final long awaitTimeoutSeconds) {
+        if (!finished) {
+            throw new DataStoreException("The crawling tasks did not finish within " + awaitTimeoutSeconds
+                    + " seconds, so the crawl is incomplete. Increase " + THREAD_POOL_AWAIT_TIMEOUT + " if this happens regularly.");
         }
     }
 
