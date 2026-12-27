@@ -58,7 +58,7 @@ script can never read a credential back.
 | `include_pattern` | *(none)* | Regular expression a file or folder's path must match to be indexed - see [Behaviour changes](#behaviour-changes-in-this-release) for what the path looks like. |
 | `exclude_pattern` | *(none)* | Regular expression a file or folder's path must not match. |
 | `number_of_threads` | `1` | Crawler worker threads, capped at twice the number of available processors. |
-| `thread_pool_await_timeout` | `60` | Seconds to wait for queued work to finish once every user (or the single `root_folder_id` folder) has been queued, before force-shutting down the pool and dropping whatever is left. Values below `1` are raised to `1`. |
+| `thread_pool_await_timeout` | `60` | Seconds to wait for queued work to finish once every user (or the single `root_folder_id` folder) has been queued, before force-shutting down the pool, dropping whatever is left and failing the crawl. Values below `1` are raised to `1`. |
 | `filter_term` | *(none)* | Term passed to Box's enterprise user listing, to crawl only a subset of users. Ignored when `root_folder_id` is set. |
 | `root_folder_id` | *(none)* | Crawl a single folder as the service account instead of enumerating and impersonating every enterprise user. The service account needs its own access to the folder - typically by being added as a collaborator - because this path never impersonates a user. The folder itself is not indexed, only its contents, which matches how a user's own root folder is crawled. |
 | `default_permissions` | *(none)* | Comma-separated Fess roles added to every document, in addition to whatever its Box collaborations resolve to; see [Roles](#roles). |
