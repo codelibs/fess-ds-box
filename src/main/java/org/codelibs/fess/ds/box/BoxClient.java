@@ -30,6 +30,7 @@ import java.util.Collection;
 import java.util.HashSet;
 import java.util.Iterator;
 import java.util.List;
+import java.util.Map;
 import java.util.NoSuchElementException;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
@@ -55,9 +56,11 @@ import org.codelibs.fess.ds.box.model.BoxUser;
 import org.codelibs.fess.exception.DataStoreException;
 
 import com.box.sdkgen.box.errors.BoxAPIError;
+import com.box.sdkgen.box.errors.RequestInfo;
 import com.box.sdkgen.box.jwtauth.BoxJWTAuth;
 import com.box.sdkgen.box.jwtauth.JWTConfig;
 import com.box.sdkgen.box.tokenstorage.TokenStorage;
+import com.box.sdkgen.internal.logging.DataSanitizer;
 import com.box.sdkgen.managers.files.GetFileByIdQueryParams;
 import com.box.sdkgen.managers.folders.GetFolderByIdQueryParams;
 import com.box.sdkgen.managers.folders.GetFolderItemsQueryParams;
@@ -73,6 +76,7 @@ import com.box.sdkgen.schemas.accesstoken.AccessToken;
 import com.fasterxml.jackson.databind.JsonNode;
 
 import okhttp3.Credentials;
+import okhttp3.HttpUrl;
 import okhttp3.OkHttpClient;
 
 /**
@@ -389,8 +393,13 @@ public class BoxClient extends AbstractCrawlerClient implements AutoCloseable {
         builder.connectTimeout(Math.max(0, getInitParameter(CONNECT_TIMEOUT, 0, Integer.class)), TimeUnit.MILLISECONDS);
         builder.readTimeout(Math.max(0, getInitParameter(READ_TIMEOUT, 0, Integer.class)), TimeUnit.MILLISECONDS);
 
+        // a failed request is printed with its parameters, and the SDK does not mask the signed JWT of a token request
+        final DataSanitizer dataSanitizer = new DataSanitizer();
+        dataSanitizer.keysToSanitize.put("assertion", StringUtil.EMPTY);
+
         return new NetworkSession.Builder().networkClient(new BoxNetworkClient(builder.build()))
                 .retryStrategy(new ApiRetryStrategy(getInitParameter(MAX_RETRY_ATTEMPTS, 5, Integer.class)))
+                .dataSanitizer(dataSanitizer)
                 .build();
     }
 
@@ -593,7 +602,21 @@ public class BoxClient extends AbstractCrawlerClient implements AutoCloseable {
                 throw new IOException("The content of " + fileId + " is not available yet.");
             }
             in.transferTo(output);
+        } catch (final BoxAPIError e) {
+            throw withRedactedUrl(e);
         }
+    }
+
+    /**
+     * A download is redirected to a signed URL that hands the content to whoever has it, and a failed
+     * request is printed with its URL. Keeps the status and the response, but only the host of the URL.
+     */
+    private static BoxAPIError withRedactedUrl(final BoxAPIError e) {
+        final RequestInfo request = e.getRequestInfo();
+        final BoxAPIError redacted = new BoxAPIError(e.getMessage(),
+                new RequestInfo(request.getMethod(), HttpUrl.get(request.getUrl()).redact(), Map.of(), Map.of()), e.getResponseInfo());
+        redacted.setStackTrace(e.getStackTrace());
+        return redacted;
     }
 
     /**
