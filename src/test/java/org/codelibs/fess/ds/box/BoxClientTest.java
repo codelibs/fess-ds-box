@@ -1113,13 +1113,16 @@ public class BoxClientTest extends UnitDsTestCase {
         assertFalse(trace.toString(), trace.toString().contains(assertion));
     }
 
+    private static final String SIGNED_URL = "https://dl.boxcloud.com/d/1/signed-path/download?sig=signed-query";
+
+    /** A brace is not allowed in a URI, so this location cannot be parsed. */
+    private static final String UNPARSABLE_URL = "https://dl.boxcloud.com/d/1/signed-path/{download}?sig=signed-query";
+
     /**
-     * A download is redirected to a signed URL that hands the content to whoever has it, so a failed
-     * download must not print it.
+     * A client whose content requests are redirected to the given location, where the download host
+     * answers with the given status and no body.
      */
-    @Test
-    public void test_getFileInputStream_failedDownloadDoesNotPrintTheSignedUrl() throws Exception {
-        final List<String> urls = new ArrayList<>();
+    private BoxClient redirectingClient(final String location, final int downloadStatus) throws Exception {
         final Map<String, Object> params = createValidParams();
         params.put("private_key", generatePrivateKeyPem());
         final BoxClient client = new BoxClient() {
@@ -1128,7 +1131,6 @@ public class BoxClientTest extends UnitDsTestCase {
                 final NetworkSession session = super.newNetworkSession();
                 final OkHttpClient fake = httpClientOf(session).newBuilder().addInterceptor(chain -> {
                     final String url = chain.request().url().toString();
-                    urls.add(url);
                     final okhttp3.Response.Builder response =
                             new okhttp3.Response.Builder().request(chain.request()).protocol(Protocol.HTTP_1_1).message("fake");
                     final MediaType json = MediaType.get("application/json");
@@ -1136,30 +1138,84 @@ public class BoxClientTest extends UnitDsTestCase {
                         return response.code(200).body(ResponseBody.create("{\"access_token\":\"t\",\"expires_in\":3600}", json)).build();
                     }
                     if (url.startsWith("https://api.box.com/")) {
-                        return response.code(302)
-                                .header("Location", "https://dl.boxcloud.com/d/1/signed-path/download?sig=signed-query")
-                                .body(ResponseBody.create("", json))
-                                .build();
+                        return response.code(302).header("Location", location).body(ResponseBody.create("", json)).build();
                     }
-                    return response.code(403).body(ResponseBody.create("{}", json)).build();
+                    return response.code(downloadStatus).body(ResponseBody.create("{}", json)).build();
                 }).build();
                 return session.withNetworkClient(new BoxNetworkClient(fake));
             }
         };
         client.setInitParameterMap(params);
         client.init();
+        return client;
+    }
+
+    private String printed(final Throwable failure) {
+        final StringWriter trace = new StringWriter();
+        failure.printStackTrace(new PrintWriter(trace));
+        assertFalse(trace.toString(), trace.toString().contains("signed-path"));
+        assertFalse(trace.toString(), trace.toString().contains("signed-query"));
+        return trace.toString();
+    }
+
+    /**
+     * A download is redirected to a signed URL that hands the content to whoever has it, so a failed
+     * download must not print it.
+     */
+    @Test
+    public void test_getFileInputStream_failedDownloadDoesNotPrintTheSignedUrl() throws Exception {
+        final BoxClient client = redirectingClient(SIGNED_URL, 403);
         try {
             final CrawlingAccessException failure =
                     Assertions.assertThrows(CrawlingAccessException.class, () -> client.getFileInputStream(new BoxFile(client, "123")));
 
-            assertTrue(urls.toString(), urls.get(urls.size() - 1).contains("signed-path"));
-            final StringWriter trace = new StringWriter();
-            failure.printStackTrace(new PrintWriter(trace));
-            assertTrue(trace.toString(), trace.toString().contains("https://dl.boxcloud.com/"));
-            assertFalse(trace.toString(), trace.toString().contains("signed-path"));
-            assertFalse(trace.toString(), trace.toString().contains("signed-query"));
+            final String trace = printed(failure);
+            assertTrue(trace, trace.contains("https://dl.boxcloud.com/"));
             // still the API error, with its status, for the failure URL
             assertEquals(403, ((BoxAPIError) failure.getCause()).getResponseInfo().getStatusCode());
+        } finally {
+            client.close();
+        }
+    }
+
+    /** The SDK reports a redirect that leads nowhere with the URL that answered it. */
+    @Test
+    public void test_getFileInputStream_redirectWithoutLocationDoesNotPrintTheSignedUrl() throws Exception {
+        final BoxClient client = redirectingClient(SIGNED_URL, 302);
+        try {
+            final CrawlingAccessException failure =
+                    Assertions.assertThrows(CrawlingAccessException.class, () -> client.getFileInputStream(new BoxFile(client, "123")));
+
+            final String trace = printed(failure);
+            assertTrue(trace, trace.contains("missing Location header for https://dl.boxcloud.com/"));
+        } finally {
+            client.close();
+        }
+    }
+
+    @Test
+    public void test_getFileInputStream_unparsableRedirectDoesNotPrintTheSignedUrl() throws Exception {
+        final BoxClient client = redirectingClient(UNPARSABLE_URL, 200);
+        try {
+            final CrawlingAccessException failure =
+                    Assertions.assertThrows(CrawlingAccessException.class, () -> client.getFileInputStream(new BoxFile(client, "123")));
+
+            final String trace = printed(failure);
+            assertTrue(trace, trace.contains("IllegalArgumentException"));
+        } finally {
+            client.close();
+        }
+    }
+
+    @Test
+    public void test_getDownloadURL_unparsableUrlIsNotPrinted() throws Exception {
+        final BoxClient client = redirectingClient(UNPARSABLE_URL, 200);
+        try {
+            final CrawlingAccessException failure =
+                    Assertions.assertThrows(CrawlingAccessException.class, () -> client.getDownloadURL("123"));
+
+            final String trace = printed(failure);
+            assertTrue(trace, trace.contains("Invalid download URL of 123"));
         } finally {
             client.close();
         }

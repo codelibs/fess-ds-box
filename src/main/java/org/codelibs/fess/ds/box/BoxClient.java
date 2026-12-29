@@ -56,6 +56,7 @@ import org.codelibs.fess.ds.box.model.BoxUser;
 import org.codelibs.fess.exception.DataStoreException;
 
 import com.box.sdkgen.box.errors.BoxAPIError;
+import com.box.sdkgen.box.errors.BoxSDKError;
 import com.box.sdkgen.box.errors.RequestInfo;
 import com.box.sdkgen.box.jwtauth.BoxJWTAuth;
 import com.box.sdkgen.box.jwtauth.JWTConfig;
@@ -583,8 +584,9 @@ public class BoxClient extends AbstractCrawlerClient implements AutoCloseable {
         final String url = connection.getDownloads().getDownloadFileUrl(fileId);
         try {
             return URI.create(url).toURL();
-        } catch (final MalformedURLException e) {
-            throw new CrawlingAccessException("Invalid download URL of " + fileId, e);
+        } catch (final IllegalArgumentException | MalformedURLException e) {
+            // the exception quotes the signed URL, so it is not kept as the cause
+            throw new CrawlingAccessException("Invalid download URL of " + fileId + ": " + e.getClass().getName());
         }
     }
 
@@ -604,6 +606,16 @@ public class BoxClient extends AbstractCrawlerClient implements AutoCloseable {
             in.transferTo(output);
         } catch (final BoxAPIError e) {
             throw withRedactedUrl(e);
+        } catch (final BoxSDKError e) {
+            if (e.getCause() != null) {
+                // e.g. a network error, whose message and causes do not carry the URL
+                throw e;
+            }
+            // e.g. "Redirect response missing Location header for <URL>"
+            throw withMessage(e.getMessage().replaceFirst("(https?://[^/]+/).*", "$1..."), e);
+        } catch (final IllegalArgumentException e) {
+            // a redirect to a URL that cannot be parsed: the message and the cause quote it
+            throw withMessage("Box's response could not be used: " + e.getClass().getName(), e);
         }
     }
 
@@ -617,6 +629,13 @@ public class BoxClient extends AbstractCrawlerClient implements AutoCloseable {
                 new RequestInfo(request.getMethod(), HttpUrl.get(request.getUrl()).redact(), Map.of(), Map.of()), e.getResponseInfo());
         redacted.setStackTrace(e.getStackTrace());
         return redacted;
+    }
+
+    /** Replaces the message and drops the causes of a failure, keeping where it happened. */
+    private static BoxSDKError withMessage(final String message, final RuntimeException e) {
+        final BoxSDKError error = new BoxSDKError(message);
+        error.setStackTrace(e.getStackTrace());
+        return error;
     }
 
     /**
