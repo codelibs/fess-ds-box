@@ -1201,7 +1201,7 @@ public class BoxClientTest extends UnitDsTestCase {
                     Assertions.assertThrows(CrawlingAccessException.class, () -> client.getFileInputStream(new BoxFile(client, "123")));
 
             final String trace = printed(failure);
-            assertTrue(trace, trace.contains("IllegalArgumentException"));
+            assertTrue(trace, trace.contains("Illegal character in path at index"));
         } finally {
             client.close();
         }
@@ -1215,7 +1215,36 @@ public class BoxClientTest extends UnitDsTestCase {
                     Assertions.assertThrows(CrawlingAccessException.class, () -> client.getDownloadURL("123"));
 
             final String trace = printed(failure);
-            assertTrue(trace, trace.contains("Invalid download URL of 123"));
+            assertTrue(trace, trace.contains("Invalid download URL of 123: Illegal character in path at index"));
+        } finally {
+            client.close();
+        }
+    }
+
+    @Test
+    public void test_getDownloadURL_relativeUrlIsReportedWithoutIt() throws Exception {
+        final BoxClient client = redirectingClient("/d/1/signed-path?sig=signed-query", 200);
+        try {
+            final CrawlingAccessException failure =
+                    Assertions.assertThrows(CrawlingAccessException.class, () -> client.getDownloadURL("123"));
+
+            final String trace = printed(failure);
+            assertTrue(trace, trace.contains("Invalid download URL of 123: URI is not absolute"));
+        } finally {
+            client.close();
+        }
+    }
+
+    /** A URL with no path and an upper-case scheme is still a signed URL. */
+    @Test
+    public void test_getFileInputStream_redirectWithoutLocationFromUrlWithoutPath() throws Exception {
+        final BoxClient client = redirectingClient("HTTPS://dl.boxcloud.com?sig=signed-query", 302);
+        try {
+            final CrawlingAccessException failure =
+                    Assertions.assertThrows(CrawlingAccessException.class, () -> client.getFileInputStream(new BoxFile(client, "123")));
+
+            final String trace = printed(failure);
+            assertTrue(trace, trace.contains("missing Location header for HTTPS://dl.boxcloud.com/..."));
         } finally {
             client.close();
         }

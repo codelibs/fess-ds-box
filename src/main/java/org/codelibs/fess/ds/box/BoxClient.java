@@ -23,6 +23,7 @@ import java.net.InetSocketAddress;
 import java.net.MalformedURLException;
 import java.net.Proxy;
 import java.net.URI;
+import java.net.URISyntaxException;
 import java.net.URL;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -586,7 +587,7 @@ public class BoxClient extends AbstractCrawlerClient implements AutoCloseable {
             return URI.create(url).toURL();
         } catch (final IllegalArgumentException | MalformedURLException e) {
             // the exception quotes the signed URL, so it is not kept as the cause
-            throw new CrawlingAccessException("Invalid download URL of " + fileId + ": " + e.getClass().getName());
+            throw new CrawlingAccessException("Invalid download URL of " + fileId + ": " + rejectionReason(e, e.getMessage()));
         }
     }
 
@@ -612,10 +613,10 @@ public class BoxClient extends AbstractCrawlerClient implements AutoCloseable {
                 throw e;
             }
             // e.g. "Redirect response missing Location header for <URL>"
-            throw withMessage(e.getMessage().replaceFirst("(https?://[^/]+/).*", "$1..."), e);
+            throw withMessage(e.getMessage().replaceFirst("(://[^/?#]+).*", "$1/..."), e);
         } catch (final IllegalArgumentException e) {
             // a redirect to a URL that cannot be parsed: the message and the cause quote it
-            throw withMessage("Box's response could not be used: " + e.getClass().getName(), e);
+            throw withMessage("Box's response could not be used: " + rejectionReason(e, e.getClass().getName()), e);
         }
     }
 
@@ -629,6 +630,14 @@ public class BoxClient extends AbstractCrawlerClient implements AutoCloseable {
                 new RequestInfo(request.getMethod(), HttpUrl.get(request.getUrl()).redact(), Map.of(), Map.of()), e.getResponseInfo());
         redacted.setStackTrace(e.getStackTrace());
         return redacted;
+    }
+
+    /**
+     * Why {@link URI#create(String)} rejected a URL, without quoting it as the exception's message
+     * does. Returns the given description for any other failure.
+     */
+    private static String rejectionReason(final Exception e, final String otherwise) {
+        return e.getCause() instanceof final URISyntaxException cause ? cause.getReason() + " at index " + cause.getIndex() : otherwise;
     }
 
     /** Replaces the message and drops the causes of a failure, keeping where it happened. */
