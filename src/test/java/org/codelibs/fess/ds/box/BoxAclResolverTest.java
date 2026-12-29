@@ -15,22 +15,21 @@
  */
 package org.codelibs.fess.ds.box;
 
-import java.util.Collection;
-import java.util.List;
-import java.util.Map;
-
-import org.junit.jupiter.api.Test;
-
-import com.box.sdk.BoxCollaboration;
-import com.box.sdk.BoxFile;
-import com.box.sdk.BoxFolder;
-import com.box.sdk.BoxItem;
-
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+
+import java.util.Collection;
+import java.util.List;
+import java.util.Map;
+
+import org.codelibs.fess.ds.box.model.BoxCollaboration;
+import org.codelibs.fess.ds.box.model.BoxFile;
+import org.codelibs.fess.ds.box.model.BoxFolder;
+import org.codelibs.fess.ds.box.model.BoxItem;
+import org.junit.jupiter.api.Test;
 
 public class BoxAclResolverTest {
 

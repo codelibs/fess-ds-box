@@ -27,16 +27,15 @@ import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.codelibs.core.lang.StringUtil;
 import org.codelibs.fess.ds.box.BoxDataStore.DocumentQuality;
+import org.codelibs.fess.ds.box.model.BoxCollaboration;
+import org.codelibs.fess.ds.box.model.BoxCollaborator;
+import org.codelibs.fess.ds.box.model.BoxFile;
+import org.codelibs.fess.ds.box.model.BoxFolder;
+import org.codelibs.fess.ds.box.model.BoxItem;
+import org.codelibs.fess.ds.box.model.BoxSharedLink;
+import org.codelibs.fess.ds.box.model.BoxUser;
 import org.codelibs.fess.helper.SystemHelper;
 import org.codelibs.fess.util.ComponentUtil;
-
-import com.box.sdk.BoxCollaboration;
-import com.box.sdk.BoxCollaborator;
-import com.box.sdk.BoxFile;
-import com.box.sdk.BoxFolder;
-import com.box.sdk.BoxItem;
-import com.box.sdk.BoxSharedLink;
-import com.box.sdk.BoxUser;
 
 /**
  * Resolves the effective search roles of a Box file.

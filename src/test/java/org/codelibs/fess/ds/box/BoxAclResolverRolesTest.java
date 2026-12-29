@@ -17,13 +17,12 @@ package org.codelibs.fess.ds.box;
 
 import java.util.List;
 
+import org.codelibs.fess.ds.box.model.BoxCollaboration;
+import org.codelibs.fess.ds.box.model.BoxFile;
 import org.codelibs.fess.helper.SystemHelper;
 import org.codelibs.fess.util.ComponentUtil;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInfo;
-
-import com.box.sdk.BoxCollaboration;
-import com.box.sdk.BoxFile;
 
 /**
  * Drives {@link BoxAclResolver#toRoles} directly.
@@ -59,7 +58,7 @@ public class BoxAclResolverRolesTest extends UnitDsTestCase {
 
     /** Builds a {@link BoxCollaboration.Info} from a raw JSON payload without any network access. */
     private static BoxCollaboration.Info collaboration(final String json) {
-        return new BoxCollaboration(null, "collab-1").new Info(json);
+        return new BoxCollaboration.Info(json);
     }
 
     private static BoxCollaboration.Info acceptedUser() {
@@ -191,5 +190,15 @@ public class BoxAclResolverRolesTest extends UnitDsTestCase {
                 List.of(systemHelper.getSearchRoleByUser("u1"), systemHelper.getSearchRoleByUser("u1@example.com"),
                         systemHelper.getSearchRoleByGroup("g1"), systemHelper.getSearchRoleByGroup("engineering")),
                 api.getCollaborationRoles());
+    }
+
+    @Test
+    public void test_toRoles_unknownStatusRoleOrAccessibleByTypeGrantsNothing() {
+        final String user = "\"accessible_by\":{\"type\":\"user\",\"id\":\"u1\"}}";
+
+        assertEquals(List.of(), new BoxAclResolver(List.of(), null).toRoles(List.of(
+                collaboration("{\"status\":\"accepted\",\"role\":\"new role\"," + user),
+                collaboration("{\"status\":\"revoked\",\"role\":\"editor\"," + user),
+                collaboration("{\"status\":\"accepted\",\"role\":\"editor\"," + "\"accessible_by\":{\"type\":\"app\",\"id\":\"a1\"}}"))));
     }
 }

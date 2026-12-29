@@ -47,6 +47,10 @@ import org.codelibs.fess.crawler.exception.MultipleCrawlingAccessException;
 import org.codelibs.fess.crawler.filter.UrlFilter;
 import org.codelibs.fess.crawler.helper.MimeTypeHelper;
 import org.codelibs.fess.ds.AbstractDataStore;
+import org.codelibs.fess.ds.box.model.BoxCollaboration;
+import org.codelibs.fess.ds.box.model.BoxFile;
+import org.codelibs.fess.ds.box.model.BoxFolder;
+import org.codelibs.fess.ds.box.model.BoxItem;
 import org.codelibs.fess.ds.callback.IndexUpdateCallback;
 import org.codelibs.fess.entity.DataStoreParams;
 import org.codelibs.fess.exception.DataStoreCrawlingException;
@@ -58,12 +62,6 @@ import org.codelibs.fess.helper.PermissionHelper;
 import org.codelibs.fess.opensearch.config.exentity.DataConfig;
 import org.codelibs.fess.util.ComponentUtil;
 import org.lastaflute.di.core.exception.ComponentNotFoundException;
-
-import com.box.sdk.BoxCollaboration;
-import com.box.sdk.BoxFile;
-import com.box.sdk.BoxFolder;
-import com.box.sdk.BoxItem;
-import com.box.sdk.BoxUser;
 
 /**
  * A data store implementation for crawling files and folders from Box.
@@ -416,8 +414,7 @@ public class BoxDataStore extends AbstractDataStore {
                     }
                     return;
                 }
-                final BoxUser user = info.getResource();
-                final String userId = user.getID();
+                final String userId = info.getID();
                 if (logger.isDebugEnabled()) {
                     logger.debug("crawling by {}", userId);
                 }

@@ -9,6 +9,12 @@ Box Data Store is an extension for Fess Data Store Crawling. It authenticates as
 single folder as the service account - and can map each file's Box collaborations onto Fess
 search roles; see [Roles](#roles).
 
+**Experimental:** this data store has not been tried against a real Box account; it is tested
+only against simulated Box API responses. Check the indexed documents and their roles before you
+rely on it.
+
+If you upgrade from an earlier version, see [UPGRADING.md](UPGRADING.md).
+
 ## Download
 
 See [Maven Repository](https://maven.codelibs.org/release/org/codelibs/fess/fess-ds-box/).
@@ -73,8 +79,8 @@ script can never read a credential back.
 | `refresh_token_interval` | `3540` (seconds) | How often the primary connection's access token is proactively refreshed in the background. |
 | `proxy_host` / `proxy_port` | *(none)* | HTTP proxy for the Box connection. Both must be set to enable it. |
 | `proxy_username` / `proxy_password` | *(none)* | Credentials for proxy basic authentication. Both must be set, and only take effect when `proxy_host`/`proxy_port` are also set. |
-| `connect_timeout` | `0` | Connection timeout in milliseconds. `0` leaves the Box SDK's own default in place. |
-| `read_timeout` | `0` | Read timeout in milliseconds. `0` leaves the Box SDK's own default in place. |
+| `connect_timeout` | `0` | Connection timeout in milliseconds. `0` means no timeout. |
+| `read_timeout` | `0` | Read timeout in milliseconds. `0` means no timeout. |
 | `max_retry_attempts` | `5` | Retries the Box SDK performs itself for `429` and `5xx` responses, with backoff that honours `Retry-After`. A different layer from `max_retry_count` below. |
 | `max_retry_count` | `10` | A separate, plugin-level retry loop that retries only `401` responses by rebuilding the connection. |
 
