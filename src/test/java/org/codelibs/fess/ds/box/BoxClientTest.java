@@ -15,25 +15,26 @@
  */
 package org.codelibs.fess.ds.box;
 
-import org.junit.jupiter.api.Test;
-import org.junit.jupiter.api.TestInfo;
-
 import java.io.StringWriter;
 import java.net.InetAddress;
+import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
 import java.net.SocketException;
 import java.net.SocketTimeoutException;
+import java.security.KeyPairGenerator;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Deque;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.concurrent.atomic.AtomicInteger;
-import java.security.KeyPairGenerator;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
+import java.util.stream.Collectors;
 
 import org.apache.logging.log4j.Level;
 import org.apache.logging.log4j.LogManager;
@@ -47,18 +48,34 @@ import org.bouncycastle.openssl.jcajce.JcaPEMWriter;
 import org.bouncycastle.openssl.jcajce.JcaPKCS8Generator;
 import org.bouncycastle.openssl.jcajce.JceOpenSSLPKCS8EncryptorBuilder;
 import org.codelibs.fess.crawler.client.AbstractCrawlerClient;
-import org.codelibs.fess.exception.DataStoreException;
 import org.codelibs.fess.ds.box.UnitDsTestCase;
+import org.codelibs.fess.ds.box.model.BoxCollaboration;
+import org.codelibs.fess.ds.box.model.BoxFile;
+import org.codelibs.fess.ds.box.model.BoxFolder;
+import org.codelibs.fess.ds.box.model.BoxItem;
+import org.codelibs.fess.exception.DataStoreException;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.TestInfo;
 
-import com.box.sdk.BoxAPIConnection;
-import com.box.sdk.BoxAPIException;
-import com.box.sdk.BoxAPIResponseException;
-import com.box.sdk.BoxConfig;
-import com.box.sdk.BoxFile;
-import com.box.sdk.BoxFolder;
-import com.box.sdk.BoxItem;
-import com.box.sdk.InMemoryLRUAccessTokenCache;
-import com.box.sdk.JWTEncryptionPreferences;
+import com.box.sdkgen.box.developertokenauth.BoxDeveloperTokenAuth;
+import com.box.sdkgen.box.errors.BoxAPIError;
+import com.box.sdkgen.box.errors.BoxSDKError;
+import com.box.sdkgen.box.errors.RequestInfo;
+import com.box.sdkgen.box.errors.ResponseInfo;
+import com.box.sdkgen.networking.boxnetworkclient.BoxNetworkClient;
+import com.box.sdkgen.networking.fetchoptions.FetchOptions;
+import com.box.sdkgen.networking.fetchresponse.FetchResponse;
+import com.box.sdkgen.networking.network.NetworkSession;
+import com.box.sdkgen.networking.networkclient.NetworkClient;
+import com.box.sdkgen.networking.retries.BoxRetryStrategy;
+import com.box.sdkgen.schemas.accesstoken.AccessToken;
+import com.fasterxml.jackson.core.JsonProcessingException;
+import com.fasterxml.jackson.databind.ObjectMapper;
+
+import okhttp3.Credentials;
+import okhttp3.OkHttpClient;
+import okhttp3.Protocol;
+import okhttp3.Request;
 
 public class BoxClientTest extends UnitDsTestCase {
 
@@ -235,9 +252,9 @@ public class BoxClientTest extends UnitDsTestCase {
         // storeData wraps the client in try-with-resources, so a revoke that throws at the very
         // end of an otherwise successful crawl would fail the whole job after every document had
         // already been indexed.
-        final RevokeRecordingConnection connection = new RevokeRecordingConnection(true);
+        final RecordingAuth auth = new RecordingAuth(true);
         final BoxClient client = new BoxClient();
-        client.connection = connection;
+        client.connection = new com.box.sdkgen.client.BoxClient(auth);
 
         try {
             client.close();
@@ -245,155 +262,301 @@ public class BoxClientTest extends UnitDsTestCase {
             fail("a failing revokeToken() must not propagate out of close(): " + e);
         }
 
-        assertTrue("close() must still have attempted the revoke", connection.revoked);
+        assertEquals("close() must still have attempted the revoke", 1, auth.revocations);
     }
 
     @Test
     public void test_close_revokesTheToken() {
         // The complement of the test above: swallowing the failure must not have turned into
         // skipping the call.
-        final RevokeRecordingConnection connection = new RevokeRecordingConnection(false);
+        final RecordingAuth auth = new RecordingAuth(false);
         final BoxClient client = new BoxClient();
-        client.connection = connection;
+        client.connection = new com.box.sdkgen.client.BoxClient(auth);
 
         client.close();
 
-        assertTrue("close() must revoke the access token", connection.revoked);
+        assertEquals("close() must revoke the access token", 1, auth.revocations);
     }
 
-    /** A connection that records - and optionally fails - the {@code revokeToken()} call. */
-    static class RevokeRecordingConnection extends BoxAPIConnection {
-        private final boolean failing;
-        boolean revoked;
+    /** An authentication that needs no network and records what is asked of it. */
+    static class RecordingAuth extends BoxDeveloperTokenAuth {
+        private final boolean failingRevoke;
+        int revocations;
+        int refreshes;
 
-        RevokeRecordingConnection(final boolean failing) {
+        RecordingAuth(final boolean failingRevoke) {
             super("dummy-token");
-            this.failing = failing;
+            this.failingRevoke = failingRevoke;
         }
 
         @Override
-        public void revokeToken() {
-            revoked = true;
-            if (failing) {
-                throw new BoxAPIException("simulated revoke failure", 401, "unauthorized");
+        public AccessToken refreshToken(final NetworkSession networkSession) {
+            refreshes++;
+            return retrieveToken(networkSession);
+        }
+
+        @Override
+        public void revokeToken(final NetworkSession networkSession) {
+            revocations++;
+            if (failingRevoke) {
+                throw new BoxSDKError("simulated revoke failure");
             }
         }
     }
 
-    @Test
-    public void test_configureConnection_defaultsLeaveTimeoutsUntouchedAndSetMaxRetryAttemptsToFive() {
+    private static NetworkSession networkSessionOf(final Map<String, Object> params) {
         final BoxClient client = new BoxClient();
-        client.setInitParameterMap(new HashMap<>());
-        final BoxAPIConnection con = new BoxAPIConnection("dummy-token");
-        final int defaultConnectTimeout = con.getConnectTimeout();
-        final int defaultReadTimeout = con.getReadTimeout();
+        client.setInitParameterMap(params);
+        return client.newNetworkSession();
+    }
 
-        client.configureConnection(con);
-
-        // connect_timeout/read_timeout were never set, so the SDK's own defaults must survive.
-        assertEquals(defaultConnectTimeout, con.getConnectTimeout());
-        assertEquals(defaultReadTimeout, con.getReadTimeout());
-        // max_retry_attempts defaults to 5, matching BoxAPIConnection.DEFAULT_MAX_RETRIES.
-        assertEquals(5, con.getMaxRetryAttempts());
+    private static OkHttpClient httpClientOf(final NetworkSession networkSession) {
+        return ((BoxNetworkClient) networkSession.getNetworkClient()).getHttpClient();
     }
 
     @Test
-    public void test_configureConnection_appliesPositiveTimeouts() {
-        final BoxClient client = new BoxClient();
+    public void test_newNetworkSession_defaultsHaveNoTimeoutAndRetryFiveTimes() {
+        final NetworkSession session = networkSessionOf(new HashMap<>());
+
+        // connect_timeout/read_timeout were never set: wait without limit, as before
+        assertEquals(0, httpClientOf(session).connectTimeoutMillis());
+        assertEquals(0, httpClientOf(session).readTimeoutMillis());
+        assertNull(httpClientOf(session).proxy());
+        // max_retry_attempts counts retries, the SDK counts attempts
+        final BoxRetryStrategy retryStrategy = (BoxRetryStrategy) session.getRetryStrategy();
+        assertEquals(6, retryStrategy.getMaxAttempts());
+        assertEquals("a network error is not retried", 0, retryStrategy.getMaxRetriesOnException());
+    }
+
+    @Test
+    public void test_newNetworkSession_appliesPositiveTimeouts() {
         final Map<String, Object> params = new HashMap<>();
         params.put("connect_timeout", "1234");
         params.put("read_timeout", "5678");
-        client.setInitParameterMap(params);
-        final BoxAPIConnection con = new BoxAPIConnection("dummy-token");
 
-        client.configureConnection(con);
+        final OkHttpClient httpClient = httpClientOf(networkSessionOf(params));
 
-        assertEquals(1234, con.getConnectTimeout());
-        assertEquals(5678, con.getReadTimeout());
+        assertEquals(1234, httpClient.connectTimeoutMillis());
+        assertEquals(5678, httpClient.readTimeoutMillis());
     }
 
     @Test
-    public void test_configureConnection_ignoresZeroOrNegativeTimeouts() {
-        final BoxClient client = new BoxClient();
+    public void test_newNetworkSession_zeroOrNegativeTimeoutsMeanNoTimeout() {
         final Map<String, Object> params = new HashMap<>();
         params.put("connect_timeout", "0");
         params.put("read_timeout", "-1");
-        client.setInitParameterMap(params);
-        final BoxAPIConnection con = new BoxAPIConnection("dummy-token");
-        final int defaultConnectTimeout = con.getConnectTimeout();
-        final int defaultReadTimeout = con.getReadTimeout();
 
-        client.configureConnection(con);
+        final OkHttpClient httpClient = httpClientOf(networkSessionOf(params));
 
-        assertEquals(defaultConnectTimeout, con.getConnectTimeout());
-        assertEquals(defaultReadTimeout, con.getReadTimeout());
+        assertEquals(0, httpClient.connectTimeoutMillis());
+        assertEquals(0, httpClient.readTimeoutMillis());
     }
 
     @Test
-    public void test_configureConnection_appliesCustomMaxRetryAttempts() {
-        final BoxClient client = new BoxClient();
+    public void test_newNetworkSession_appliesCustomMaxRetryAttempts() {
         final Map<String, Object> params = new HashMap<>();
         params.put("max_retry_attempts", "9");
-        client.setInitParameterMap(params);
-        final BoxAPIConnection con = new BoxAPIConnection("dummy-token");
 
-        client.configureConnection(con);
+        assertEquals(10, ((BoxRetryStrategy) networkSessionOf(params).getRetryStrategy()).getMaxAttempts());
+    }
 
-        assertEquals(9, con.getMaxRetryAttempts());
+    private static Request tunnelRequest() {
+        return new Request.Builder().url("https://api.box.com/").build();
+    }
+
+    private static okhttp3.Response proxyChallenge(final Request request) {
+        return new okhttp3.Response.Builder().request(request).protocol(Protocol.HTTP_1_1).code(407).message("auth required").build();
     }
 
     @Test
-    public void test_configureConnection_appliesProxyBasicAuthWhenHostPortUserAndPasswordPresent() {
-        final BoxClient client = new BoxClient();
+    public void test_newNetworkSession_appliesProxyBasicAuthWhenHostPortUserAndPasswordPresent() throws Exception {
         final Map<String, Object> params = new HashMap<>();
         params.put("proxy_host", "proxy.example.com");
         params.put("proxy_port", "8080");
         params.put("proxy_username", "proxy_user");
         params.put("proxy_password", "proxy_pass");
-        client.setInitParameterMap(params);
-        final BoxAPIConnection con = new BoxAPIConnection("dummy-token");
 
-        client.configureConnection(con);
+        final OkHttpClient httpClient = httpClientOf(networkSessionOf(params));
 
-        assertNotNull(con.getProxy());
-        assertEquals("proxy_user", con.getProxyUsername());
-        assertEquals("proxy_pass", con.getProxyPassword());
+        final InetSocketAddress address = (InetSocketAddress) httpClient.proxy().address();
+        assertEquals("proxy.example.com", address.getHostName());
+        assertEquals(8080, address.getPort());
+        final Request authenticated = httpClient.proxyAuthenticator().authenticate(null, proxyChallenge(tunnelRequest()));
+        assertEquals(Credentials.basic("proxy_user", "proxy_pass"), authenticated.header("Proxy-Authorization"));
+        assertNull("rejected credentials must not be sent again",
+                httpClient.proxyAuthenticator().authenticate(null, proxyChallenge(authenticated)));
     }
 
     @Test
-    public void test_configureConnection_skipsProxyAuthWithoutProxyHostAndPort() {
-        final BoxClient client = new BoxClient();
+    public void test_newNetworkSession_skipsProxyAuthWithoutProxyHostAndPort() throws Exception {
         final Map<String, Object> params = new HashMap<>();
         // Username and password given, but no proxy host/port - there is no proxy to
         // authenticate against, so neither must be applied.
         params.put("proxy_username", "proxy_user");
         params.put("proxy_password", "proxy_pass");
-        client.setInitParameterMap(params);
-        final BoxAPIConnection con = new BoxAPIConnection("dummy-token");
 
-        client.configureConnection(con);
+        final OkHttpClient httpClient = httpClientOf(networkSessionOf(params));
 
-        assertNull(con.getProxy());
-        assertNull(con.getProxyUsername());
-        assertNull(con.getProxyPassword());
+        assertNull(httpClient.proxy());
+        assertNull(httpClient.proxyAuthenticator().authenticate(null, proxyChallenge(tunnelRequest())));
     }
 
     @Test
-    public void test_configureConnection_skipsProxyAuthWhenOnlyUsernameGiven() {
-        final BoxClient client = new BoxClient();
+    public void test_newNetworkSession_skipsProxyAuthWhenOnlyUsernameGiven() throws Exception {
         final Map<String, Object> params = new HashMap<>();
         params.put("proxy_host", "proxy.example.com");
         params.put("proxy_port", "8080");
         params.put("proxy_username", "proxy_user");
         // proxy_password intentionally omitted
-        client.setInitParameterMap(params);
-        final BoxAPIConnection con = new BoxAPIConnection("dummy-token");
 
-        client.configureConnection(con);
+        final OkHttpClient httpClient = httpClientOf(networkSessionOf(params));
 
-        assertNotNull("the proxy itself must still be set", con.getProxy());
-        assertNull("basic auth must not be applied with only a username", con.getProxyUsername());
-        assertNull("basic auth must not be applied with only a username", con.getProxyPassword());
+        assertNotNull("the proxy itself must still be set", httpClient.proxy());
+        assertNull("basic auth must not be applied with only a username",
+                httpClient.proxyAuthenticator().authenticate(null, proxyChallenge(tunnelRequest())));
+    }
+
+    // --- retries and the access token ---
+
+    private static FetchResponse response(final int status) {
+        return new FetchResponse.Builder(status, new HashMap<>()).build();
+    }
+
+    @Test
+    public void test_apiRetryStrategy_leaves401ToThePluginAndRetries429() {
+        final BoxClient.ApiRetryStrategy strategy = new BoxClient.ApiRetryStrategy(2);
+        final RecordingAuth auth = new RecordingAuth(false);
+        final FetchOptions options = new FetchOptions.Builder("https://api.box.com/2.0/files/1", "GET").auth(auth).build();
+
+        assertFalse(strategy.shouldRetry(options, response(401), 1));
+        assertEquals("the SDK must not exchange tokens on its own for a 401", 0, auth.refreshes);
+        assertTrue(strategy.shouldRetry(options, response(429), 1));
+        assertTrue(strategy.shouldRetry(options, response(503), 2));
+        assertFalse("max_retry_attempts=2 allows three attempts", strategy.shouldRetry(options, response(429), 3));
+        assertFalse(strategy.shouldRetry(options, response(404), 1));
+    }
+
+    @Test
+    public void test_apiRetryStrategy_negativeRetryCountStillSendsOnce() {
+        assertEquals(1, new BoxClient.ApiRetryStrategy(-1).getMaxAttempts());
+    }
+
+    private static AccessToken token(final long expiresIn) {
+        return new AccessToken.Builder().accessToken("t" + expiresIn).expiresIn(expiresIn).build();
+    }
+
+    @Test
+    public void test_expiringTokenStorage_dropsATokenShortlyBeforeItExpires() {
+        final BoxClient.ExpiringTokenStorage storage = new BoxClient.ExpiringTokenStorage();
+        assertNull(storage.get());
+
+        storage.store(token(3600));
+        assertEquals("t3600", storage.get().getAccessToken());
+
+        storage.store(token(59));
+        assertNull("a token about to expire must be replaced before Box rejects it", storage.get());
+
+        storage.store(token(3600));
+        storage.clear();
+        assertNull(storage.get());
+    }
+
+    @Test
+    public void test_createConnection_rebuildReplacesTheToken() {
+        final RecordingAuth auth = new RecordingAuth(false);
+        final BoxClient client = new BoxClient();
+        client.setInitParameterMap(new HashMap<>());
+        client.auth = auth;
+        client.impersonatedUserId = "user-1";
+
+        client.createConnection();
+        assertEquals("the first connection uses the stored token", 0, auth.refreshes);
+
+        client.createConnection();
+        assertEquals("a rebuild follows a 401, so it must not reuse the rejected token", 1, auth.refreshes);
+    }
+
+    // --- requests and pagination ---
+
+    /** A client whose requests are answered from a queue of JSON bodies instead of Box. */
+    private static BoxClient stubbedClient(final List<FetchOptions> requests, final String... bodies) {
+        final Deque<String> queue = new ArrayDeque<>(List.of(bodies));
+        final NetworkClient networkClient = options -> {
+            requests.add(options);
+            try {
+                return new FetchResponse.Builder(200, new HashMap<>()).data(new ObjectMapper().readTree(queue.removeFirst())).build();
+            } catch (final JsonProcessingException e) {
+                throw new IllegalStateException(e);
+            }
+        };
+        final BoxClient client = new BoxClient();
+        client.setInitParameterMap(new HashMap<>());
+        client.auth = new RecordingAuth(false);
+        client.networkSession = new NetworkSession.Builder().networkClient(networkClient).build();
+        client.connection = client.newConnection();
+        client.maxRetryCount = 1;
+        return client;
+    }
+
+    @Test
+    public void test_getUsers_pagesByOffset() {
+        final List<FetchOptions> requests = new ArrayList<>();
+        final BoxClient client = stubbedClient(requests,
+                "{\"total_count\":1001,\"offset\":0,\"limit\":1000,\"entries\":[{\"type\":\"user\",\"id\":\"u1\",\"login\":\"a@example.com\"}]}",
+                "{\"total_count\":1001,\"offset\":1000,\"limit\":1000,\"entries\":[{\"type\":\"user\",\"id\":\"u2\"}]}");
+        final List<String> ids = new ArrayList<>();
+
+        client.getUsers("a", user -> ids.add(user.getID()));
+
+        assertEquals(List.of("u1", "u2"), ids);
+        assertEquals(2, requests.size());
+        assertEquals("a", requests.get(0).getParams().get("filter_term"));
+        assertEquals("0", requests.get(0).getParams().get("offset"));
+        assertEquals("1000", requests.get(1).getParams().get("offset"));
+    }
+
+    @Test
+    public void test_getChildren_followsMarkers() {
+        final List<FetchOptions> requests = new ArrayList<>();
+        final BoxClient client = stubbedClient(requests,
+                "{\"entries\":[{\"type\":\"file\",\"id\":\"f1\",\"name\":\"a.txt\"}],\"next_marker\":\"m1\"}",
+                "{\"entries\":[],\"next_marker\":\"m2\"}", "{\"entries\":[{\"type\":\"web_link\",\"id\":\"w1\"}],\"next_marker\":null}");
+        final List<String> items = new ArrayList<>();
+
+        client.getRootFolder().getChildren("type", "id", "name").forEach(info -> items.add(info.getType() + ":" + info.getID()));
+
+        assertEquals(List.of("file:f1", "web_link:w1"), items);
+        assertEquals(3, requests.size());
+        assertEquals("type,id,name", requests.get(0).getParams().get("fields"));
+        assertEquals("true", requests.get(0).getParams().get("usemarker"));
+        assertNull(requests.get(0).getParams().get("marker"));
+        assertEquals("m2", requests.get(2).getParams().get("marker"));
+    }
+
+    @Test
+    public void test_getFileCollaborations_followsMarkers() {
+        final List<FetchOptions> requests = new ArrayList<>();
+        final BoxClient client =
+                stubbedClient(requests, "{\"entries\":[{\"type\":\"collaboration\",\"id\":\"c1\"}],\"next_marker\":\"m1\"}",
+                        "{\"entries\":[{\"type\":\"collaboration\",\"id\":\"c2\"}],\"next_marker\":\"\"}");
+
+        final List<BoxCollaboration.Info> collaborations = client.getFileCollaborations("f1");
+
+        assertEquals(List.of("c1", "c2"), collaborations.stream().map(BoxCollaboration.Info::getID).collect(Collectors.toList()));
+        assertEquals("m1", requests.get(1).getParams().get("marker"));
+    }
+
+    @Test
+    public void test_getFileJson_requestsTheFields() {
+        final List<FetchOptions> requests = new ArrayList<>();
+        final BoxClient client = stubbedClient(requests, "{\"type\":\"file\",\"id\":\"f1\",\"name\":\"a.txt\",\"size\":12}");
+
+        final BoxFile.Info info = new BoxFile(client, "f1").getInfo("name", "size");
+
+        assertEquals("a.txt", info.getName());
+        assertEquals(12L, info.getSize());
+        assertEquals("name,size", requests.get(0).getParams().get("fields"));
+        assertTrue(requests.get(0).getUrl(), requests.get(0).getUrl().endsWith("/2.0/files/f1"));
     }
 
     // --- getFiles(BoxFolder, String[], Consumer<BoxFile>, Consumer<BoxFolder>) ---
@@ -402,6 +565,11 @@ public class BoxClientTest extends UnitDsTestCase {
 
     private static BoxItem.Info fileInfo(final String id) {
         return new BoxFile(null, id).new Info("{\"type\":\"file\",\"id\":\"" + id + "\"}");
+    }
+
+    private static BoxAPIError apiError(final int status) {
+        return new BoxAPIError("Status " + status, new RequestInfo("GET", "https://api.box.com/2.0/files/1", Map.of(), Map.of()),
+                new ResponseInfo(status, Map.of()));
     }
 
     private static BoxItem.Info folderInfo(final String id) {
@@ -556,7 +724,7 @@ public class BoxClientTest extends UnitDsTestCase {
         try {
             client.getFiles(new RecordingFolder("root", List.of(fileInfo("f1"))), TEST_FIELDS, f -> {
                 attempts.incrementAndGet();
-                throw new BoxAPIResponseException("unauthorized", 401, "", null);
+                throw apiError(401);
             });
         } finally {
             appender.detach();
@@ -628,20 +796,17 @@ public class BoxClientTest extends UnitDsTestCase {
     private BoxClient newFailingClient(final RuntimeException failure) {
         final SeamBoxClient client = new SeamBoxClient() {
             @Override
-            protected BoxAPIConnection newConnection() {
+            protected com.box.sdkgen.client.BoxClient newConnection() {
                 throw failure;
             }
         };
         client.setInitParameterMap(new HashMap<>());
-        client.boxConfig = new BoxConfig("cid", "secret", "ent", new JWTEncryptionPreferences());
-        client.accessTokenCache = new InMemoryLRUAccessTokenCache(8);
         return client;
     }
 
     @Test
     public void test_createConnection_boxApiExceptionKeepsCause() {
-        final BoxAPIException failure =
-                new BoxAPIException("Couldn't connect to the Box API due to a network error.", new SocketException("Connection reset"));
+        final BoxSDKError failure = new BoxSDKError("Connection reset", new SocketException("Connection reset"));
         try {
             newFailingClient(failure).createConnection();
             fail();
@@ -649,6 +814,16 @@ public class BoxClientTest extends UnitDsTestCase {
             assertTrue(e.getMessage(), e.getMessage().contains("Failed to create new connection"));
             assertTrue(e.getMessage(), e.getMessage().contains("java.net.SocketException: Connection reset"));
             assertSame(failure, e.getCause());
+        }
+    }
+
+    @Test
+    public void test_createConnection_boxApiErrorReportsTheStatus() {
+        try {
+            newFailingClient(apiError(401)).createConnection();
+            fail();
+        } catch (final DataStoreException e) {
+            assertTrue(e.getMessage(), e.getMessage().contains("responseCode = 401"));
         }
     }
 
@@ -671,9 +846,9 @@ public class BoxClientTest extends UnitDsTestCase {
         // cancelled leaves "Socket closed" as the deepest one.
         final SocketTimeoutException timeout = new SocketTimeoutException("timeout");
         timeout.initCause(new SocketException("Socket closed"));
-        final BoxAPIException failure = new BoxAPIException("Couldn't connect to the Box API due to a network error.", timeout);
+        final BoxSDKError failure = new BoxSDKError("timeout", timeout);
         assertEquals(
-                "com.box.sdk.BoxAPIException: Couldn't connect to the Box API due to a network error."
+                "com.box.sdkgen.box.errors.BoxSDKError: timeout"
                         + " (caused by: java.net.SocketTimeoutException: timeout -> java.net.SocketException: Socket closed)",
                 BoxClient.describeCause(failure));
     }
@@ -693,8 +868,8 @@ public class BoxClientTest extends UnitDsTestCase {
 
     @Test
     public void test_describeCause_isSingleLine() {
-        final String text = BoxClient.describeCause(new BoxAPIException("bad json\n{\"huge\": \"body\"}"));
-        assertEquals("com.box.sdk.BoxAPIException: bad json", text);
+        final String text = BoxClient.describeCause(new BoxSDKError("bad json\n{\"huge\": \"body\"}"));
+        assertEquals("com.box.sdkgen.box.errors.BoxSDKError: bad json", text);
     }
 
     // --- init: the first token exchange honours connect_timeout / read_timeout ---
@@ -782,41 +957,25 @@ public class BoxClientTest extends UnitDsTestCase {
     // --- forUser / createConnection: per-user identity isolation ---
 
     /**
-     * A {@link BoxClient} whose {@link #newConnection()} hands out an offline, recording
-     * connection instead of performing a JWT token exchange with Box. This is the only seam the
-     * identity wiring - which connection each client gets, and whether impersonation survives a
-     * rebuild - can be observed through without a live tenant.
+     * A {@link BoxClient} whose {@link #newConnection()} hands out an offline SDK client, so that
+     * no JWT token exchange with Box is made. This is the seam the identity wiring - which SDK
+     * client each client gets, and whether impersonation survives a rebuild - is observed through
+     * without a live tenant.
      */
     static class SeamBoxClient extends BoxClient {
-        final List<AsUserRecordingConnection> createdConnections = new ArrayList<>();
+        final List<com.box.sdkgen.client.BoxClient> createdConnections = new ArrayList<>();
 
         @Override
-        protected BoxAPIConnection newConnection() {
-            final AsUserRecordingConnection con = new AsUserRecordingConnection();
+        protected com.box.sdkgen.client.BoxClient newConnection() {
+            auth = auth != null ? auth : new RecordingAuth(false);
+            final com.box.sdkgen.client.BoxClient con = super.newConnection();
             createdConnections.add(con);
             return con;
         }
     }
 
-    /** A connection that records every {@code asUser()} call made on it. */
-    static class AsUserRecordingConnection extends BoxAPIConnection {
-        final List<String> asUserCalls = new ArrayList<>();
-
-        AsUserRecordingConnection() {
-            super("dummy-token");
-        }
-
-        @Override
-        public void asUser(final String userId) {
-            asUserCalls.add(userId);
-            super.asUser(userId);
-        }
-
-        @Override
-        public void revokeToken() {
-            // The real implementation issues a live HTTP request to Box; these tests must stay
-            // offline, and close() is called on the service-account client below.
-        }
+    private static String asUserOf(final com.box.sdkgen.client.BoxClient con) {
+        return con.getNetworkSession().getAdditionalHeaders().get("As-User");
     }
 
     /**
@@ -844,9 +1003,8 @@ public class BoxClientTest extends UnitDsTestCase {
         params.put("max_retry_attempts", "7");
         client.setInitParameterMap(params);
         client.baseUrl = "https://app.box.com";
-        client.boxConfig = new BoxConfig("cid", "secret", "ent", new JWTEncryptionPreferences());
+        client.auth = new RecordingAuth(false);
         client.maxRetryCount = 4;
-        client.accessTokenCache = new InMemoryLRUAccessTokenCache(8);
         client.setMaxCachedContentSize(12345L);
         return client;
     }
@@ -858,21 +1016,20 @@ public class BoxClientTest extends UnitDsTestCase {
         final BoxClient userClient = client.forUser("user-1");
 
         assertNotSame("each user must get its own client", client, userClient);
-        assertSame("the per-user client must reuse the app configuration", client.boxConfig, userClient.boxConfig);
-        assertSame("the per-user client must share the token cache, so impersonating costs no extra token exchange",
-                client.accessTokenCache, userClient.accessTokenCache);
+        assertSame("the per-user client must share the authentication, so impersonating costs no extra token exchange", client.auth,
+                userClient.auth);
         assertEquals("the per-user client must inherit max_retry_count", client.maxRetryCount, userClient.maxRetryCount);
         assertEquals("init() is never called on the per-user client, so maxCachedContentSize must be copied explicitly", 12345L,
                 maxCachedContentSizeOf(userClient));
         assertEquals("the per-user client must remember whom it impersonates", "user-1", userClient.impersonatedUserId);
 
         assertEquals("forUser must open a connection of its own", 1, client.createdConnections.size());
-        final AsUserRecordingConnection userConnection = client.createdConnections.get(0);
         assertNotSame("the per-user connection must not be the shared one", client.connection, userClient.connection);
-        assertSame(userConnection, userClient.connection);
-        assertEquals("the per-user connection must be impersonating that user", List.of("user-1"), userConnection.asUserCalls);
-        assertEquals("the shared connection settings must reach the per-user connection too", 7,
-                userClient.connection.getMaxRetryAttempts());
+        assertEquals("the per-user connection must be impersonating that user", "user-1", asUserOf(userClient.connection));
+        assertSame("the shared connection settings must reach the per-user connection too", client.networkSession,
+                userClient.networkSession);
+        assertSame(client.networkSession.getNetworkClient(), userClient.connection.getNetworkSession().getNetworkClient());
+        assertEquals(8, ((BoxRetryStrategy) userClient.connection.getNetworkSession().getRetryStrategy()).getMaxAttempts());
     }
 
     @Test
@@ -886,9 +1043,7 @@ public class BoxClientTest extends UnitDsTestCase {
         userClient.createConnection();
 
         assertEquals(1, userClient.createdConnections.size());
-        assertEquals("a rebuilt connection must re-apply the impersonation", List.of("user-1"),
-                userClient.createdConnections.get(0).asUserCalls);
-        assertSame(userClient.createdConnections.get(0), userClient.connection);
+        assertEquals("a rebuilt connection must re-apply the impersonation", "user-1", asUserOf(userClient.connection));
         assertNull("a per-user client must not schedule its own token refresh task", userClient.refreshTokenTask);
     }
 
@@ -901,8 +1056,7 @@ public class BoxClientTest extends UnitDsTestCase {
 
         try {
             assertEquals(1, client.createdConnections.size());
-            assertEquals("the service-account connection must never be impersonated", List.of(),
-                    client.createdConnections.get(0).asUserCalls);
+            assertNull("the service-account connection must never be impersonated", asUserOf(client.connection));
             assertNotNull("the service-account client keeps the belt-and-braces refresh timer", client.refreshTokenTask);
         } finally {
             client.close();

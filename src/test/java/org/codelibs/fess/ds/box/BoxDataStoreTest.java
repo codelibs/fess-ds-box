@@ -17,11 +17,6 @@ package org.codelibs.fess.ds.box;
 
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
-import java.util.concurrent.LinkedBlockingQueue;
-import java.util.concurrent.ThreadPoolExecutor;
-import org.junit.jupiter.api.Test;
-import org.junit.jupiter.api.TestInfo;
-
 import java.io.ByteArrayInputStream;
 import java.io.File;
 import java.io.IOException;
@@ -41,6 +36,8 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
@@ -52,9 +49,15 @@ import org.codelibs.core.exception.InterruptedRuntimeException;
 import org.codelibs.fess.Constants;
 import org.codelibs.fess.app.service.FailureUrlService;
 import org.codelibs.fess.crawler.exception.CrawlingAccessException;
-import org.codelibs.fess.crawler.filter.UrlFilter;
 import org.codelibs.fess.crawler.extractor.ExtractorFactory;
 import org.codelibs.fess.crawler.extractor.impl.TikaExtractor;
+import org.codelibs.fess.crawler.filter.UrlFilter;
+import org.codelibs.fess.ds.box.UnitDsTestCase;
+import org.codelibs.fess.ds.box.model.BoxCollaboration;
+import org.codelibs.fess.ds.box.model.BoxFile;
+import org.codelibs.fess.ds.box.model.BoxFolder;
+import org.codelibs.fess.ds.box.model.BoxItem;
+import org.codelibs.fess.ds.box.model.BoxUser;
 import org.codelibs.fess.ds.callback.IndexUpdateCallback;
 import org.codelibs.fess.entity.DataStoreParams;
 import org.codelibs.fess.exception.DataStoreException;
@@ -68,13 +71,12 @@ import org.codelibs.fess.opensearch.config.exentity.DataConfig;
 import org.codelibs.fess.opensearch.config.exentity.FailureUrl;
 import org.codelibs.fess.script.ScriptEngineFactory;
 import org.codelibs.fess.util.ComponentUtil;
-import org.codelibs.fess.ds.box.UnitDsTestCase;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.TestInfo;
 
-import com.box.sdk.BoxAPIException;
-import com.box.sdk.BoxCollaboration;
-import com.box.sdk.BoxFile;
-import com.box.sdk.BoxFolder;
-import com.box.sdk.BoxUser;
+import com.box.sdkgen.box.errors.BoxAPIError;
+import com.box.sdkgen.box.errors.RequestInfo;
+import com.box.sdkgen.box.errors.ResponseInfo;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 
@@ -1583,7 +1585,7 @@ public class BoxDataStoreTest extends UnitDsTestCase {
             return buildFolderMap(config, client, aclResolver, defaultDataMap, quality, folder);
         }
 
-        public String callGetPath(final com.box.sdk.BoxItem.Info info) {
+        public String callGetPath(final BoxItem.Info info) {
             return getPath(info);
         }
     }
@@ -1655,9 +1657,8 @@ public class BoxDataStoreTest extends UnitDsTestCase {
         }
 
         @Override
-        public com.box.sdk.BoxResourceIterable<BoxCollaboration.Info> getAllFileCollaborations(final String... fields) {
-            // The real BoxFile implementation needs a live BoxAPIConnection, which this fake file
-            // has none of. Counted so a test can pin that BoxDataStore.BoxFileAPI never issues
+        public List<BoxCollaboration.Info> getAllFileCollaborations() {
+            // The real BoxFile implementation needs a client, which this fake file has none of. Counted so a test can pin that BoxDataStore.BoxFileAPI never issues
             // this request until a script actually asks for the collaborations.
             collaborationCalls++;
             return null;
@@ -1786,8 +1787,8 @@ public class BoxDataStoreTest extends UnitDsTestCase {
 
         @Override
         public void getUsers(final String filterTerm, final Consumer<BoxUser.Info> consumer) {
-            consumer.accept(new BoxUser(null, "u1").new Info("{\"type\":\"user\",\"id\":\"u1\"}"));
-            consumer.accept(new BoxUser(null, "u2").new Info("{\"type\":\"user\",\"id\":\"u2\"}"));
+            consumer.accept(new BoxUser.Info("{\"type\":\"user\",\"id\":\"u1\"}"));
+            consumer.accept(new BoxUser.Info("{\"type\":\"user\",\"id\":\"u2\"}"));
         }
 
         @Override
@@ -1814,13 +1815,14 @@ public class BoxDataStoreTest extends UnitDsTestCase {
         }
 
         RuntimeException failure() {
-            return new BoxAPIException("simulated failure", 403, "");
+            return new BoxAPIError("simulated failure", new RequestInfo("GET", "https://api.box.com/2.0/folders/0", Map.of(), Map.of()),
+                    new ResponseInfo(403, Map.of()));
         }
 
         @Override
         public void getUsers(final String filterTerm, final Consumer<BoxUser.Info> consumer) {
             for (final String id : List.of("u1", "u2", "u3")) {
-                consumer.accept(new BoxUser(null, id).new Info("{\"type\":\"user\",\"id\":\"" + id + "\"}"));
+                consumer.accept(new BoxUser.Info("{\"type\":\"user\",\"id\":\"" + id + "\"}"));
             }
         }
 

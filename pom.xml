@@ -18,7 +18,7 @@
 		<relativePath />
 	</parent>
 	<properties>
-		<box.version>5.22.0</box.version>
+		<box.version>10.23.0</box.version>
 	</properties>
 	<build>
 		<plugins>
@@ -48,7 +48,6 @@
 									<include>com.squareup.okhttp3:okhttp-jvm</include>
 									<include>com.squareup.okio:okio-jvm</include>
 									<include>org.jetbrains.kotlin:kotlin-stdlib</include>
-									<include>com.eclipsesource.minimal-json:minimal-json</include>
 									<include>org.bitbucket.b_c:jose4j</include>
 								</includes>
 							</artifactSet>
@@ -170,8 +169,9 @@
 			<scope>test</scope>
 		</dependency>
 		<!-- box-java-sdk declares Jackson at runtime scope, so it is absent from the compile
-		     classpath, and this plugin's own code (BoxNoteParser, BoxDataStore) imports it
-		     directly. These declarations put it back.
+		     classpath, and this plugin's own code (BoxClient, BoxNoteParser, the model
+		     package) imports it directly. These declarations put it back. They are provided
+		     scope because Fess has Jackson in WEB-INF/lib; it is not shaded into this jar.
 
 		     Deliberately ${jackson2.version}, not ${jackson.version}: fess-parent repointed
 		     jackson.version at Jackson 3, whose artifacts live under the tools.jackson.*
@@ -205,13 +205,18 @@
 					<groupId>com.squareup.okhttp3</groupId>
 					<artifactId>okhttp</artifactId>
 				</exclusion>
+				<!-- the version box-java-sdk pins is older than the one okhttp-jvm needs -->
+				<exclusion>
+					<groupId>com.squareup.okio</groupId>
+					<artifactId>okio</artifactId>
+				</exclusion>
 			</exclusions>
 		</dependency>
 		<dependency>
-			<!-- 17 classes of box-java-sdk call okhttp - BoxAPIConnection, BoxAPIRequest and
-			     the multipart requests among them - so the SDK cannot work without it. Fess
-			     supplied it until 15.9; it travels in the plugin jar now, so an installation
-			     that does not crawl Box does not pay for it. -->
+			<!-- box-java-sdk makes every request with okhttp, and BoxClient configures that
+			     client, so neither works without it. Fess supplied it until 15.9; it travels
+			     in the plugin jar now, so an installation that does not crawl Box does not pay
+			     for it. -->
 			<groupId>com.squareup.okhttp3</groupId>
 			<artifactId>okhttp-jvm</artifactId>
 			<version>${okhttp.version}</version>
