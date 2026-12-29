@@ -874,11 +874,13 @@ public class BoxDataStoreTest extends UnitDsTestCase {
         assertEquals("folder", fileMap.get("type"));
         assertEquals("folder-1", fileMap.get("id"));
         assertEquals("Projects", fileMap.get("name"));
-        // A folder genuinely has no content, size, sha1 or download URL - these keys must be
+        // A folder genuinely has no content, sha1 or download URL - these keys must be
         // absent, not merely null-valued by accident.
         assertFalse(fileMap.containsKey("sha1"));
         assertFalse(fileMap.containsKey("download_url"));
-        assertFalse(fileMap.containsKey("size"));
+        // "size" is the exception: it must be there with no value, or file.size is Map.size()
+        assertTrue(fileMap.containsKey("size"));
+        assertNull(fileMap.get("size"));
         assertFalse(fileMap.containsKey("mimetype"));
         assertFalse(fileMap.containsKey("filetype"));
     }
