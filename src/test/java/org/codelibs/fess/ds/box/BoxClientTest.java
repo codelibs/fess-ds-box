@@ -15,6 +15,7 @@
  */
 package org.codelibs.fess.ds.box;
 
+import java.io.PrintWriter;
 import java.io.StringWriter;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
@@ -48,12 +49,14 @@ import org.bouncycastle.openssl.jcajce.JcaPEMWriter;
 import org.bouncycastle.openssl.jcajce.JcaPKCS8Generator;
 import org.bouncycastle.openssl.jcajce.JceOpenSSLPKCS8EncryptorBuilder;
 import org.codelibs.fess.crawler.client.AbstractCrawlerClient;
+import org.codelibs.fess.crawler.exception.CrawlingAccessException;
 import org.codelibs.fess.ds.box.UnitDsTestCase;
 import org.codelibs.fess.ds.box.model.BoxCollaboration;
 import org.codelibs.fess.ds.box.model.BoxFile;
 import org.codelibs.fess.ds.box.model.BoxFolder;
 import org.codelibs.fess.ds.box.model.BoxItem;
 import org.codelibs.fess.exception.DataStoreException;
+import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInfo;
 
@@ -73,9 +76,12 @@ import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
 
 import okhttp3.Credentials;
+import okhttp3.MediaType;
 import okhttp3.OkHttpClient;
 import okhttp3.Protocol;
 import okhttp3.Request;
+import okhttp3.ResponseBody;
+import okio.Buffer;
 
 public class BoxClientTest extends UnitDsTestCase {
 
@@ -882,18 +888,8 @@ public class BoxClientTest extends UnitDsTestCase {
      */
     @Test
     public void test_init_firstTokenExchangeHonoursConfiguredTimeouts() throws Exception {
-        final StringWriter pem = new StringWriter();
-        final KeyPairGenerator generator = KeyPairGenerator.getInstance("RSA");
-        generator.initialize(2048);
-        try (JcaPEMWriter writer = new JcaPEMWriter(pem)) {
-            writer.writeObject(new JcaPKCS8Generator(generator.generateKeyPair().getPrivate(),
-                    new JceOpenSSLPKCS8EncryptorBuilder(PKCS8Generator.AES_256_CBC).setPasssword("test_passphrase".toCharArray())
-                            .setProvider(new BouncyCastleProvider())
-                            .build()));
-        }
-
         final Map<String, Object> params = createValidParams();
-        params.put("private_key", pem.toString());
+        params.put("private_key", generatePrivateKeyPem());
         params.put("connect_timeout", "500");
         params.put("read_timeout", "500");
         final BoxClient client = new BoxClient();
@@ -1058,6 +1054,112 @@ public class BoxClientTest extends UnitDsTestCase {
             assertEquals(1, client.createdConnections.size());
             assertNull("the service-account connection must never be impersonated", asUserOf(client.connection));
             assertNotNull("the service-account client keeps the belt-and-braces refresh timer", client.refreshTokenTask);
+        } finally {
+            client.close();
+        }
+    }
+
+    /** An encrypted private key that the SDK can sign the JWT with. */
+    private String generatePrivateKeyPem() throws Exception {
+        final StringWriter pem = new StringWriter();
+        final KeyPairGenerator generator = KeyPairGenerator.getInstance("RSA");
+        generator.initialize(2048);
+        try (JcaPEMWriter writer = new JcaPEMWriter(pem)) {
+            writer.writeObject(new JcaPKCS8Generator(generator.generateKeyPair().getPrivate(),
+                    new JceOpenSSLPKCS8EncryptorBuilder(PKCS8Generator.AES_256_CBC).setPasssword("test_passphrase".toCharArray())
+                            .setProvider(new BouncyCastleProvider())
+                            .build()));
+        }
+        return pem.toString();
+    }
+
+    /**
+     * A failed request is printed with its body, and the stack trace ends up in the crawler log and
+     * in the failure URL. The JWT that asks for a token must not be part of it.
+     */
+    @Test
+    public void test_init_rejectedTokenRequestDoesNotPrintTheAssertion() throws Exception {
+        final List<String> requestBodies = new ArrayList<>();
+        final Map<String, Object> params = createValidParams();
+        params.put("private_key", generatePrivateKeyPem());
+        final BoxClient client = new BoxClient() {
+            @Override
+            protected NetworkSession newNetworkSession() {
+                final NetworkSession session = super.newNetworkSession();
+                final OkHttpClient rejecting = httpClientOf(session).newBuilder().addInterceptor(chain -> {
+                    final Buffer body = new Buffer();
+                    chain.request().body().writeTo(body);
+                    requestBodies.add(body.readUtf8());
+                    return new okhttp3.Response.Builder().request(chain.request())
+                            .protocol(Protocol.HTTP_1_1)
+                            .code(400)
+                            .message("Bad Request")
+                            .body(ResponseBody.create("{\"error\":\"invalid_grant\"}", MediaType.get("application/json")))
+                            .build();
+                }).build();
+                return session.withNetworkClient(new BoxNetworkClient(rejecting));
+            }
+        };
+        client.setInitParameterMap(params);
+
+        final DataStoreException failure = Assertions.assertThrows(DataStoreException.class, client::init);
+
+        final String assertion = requestBodies.get(0).replaceAll(".*(^|&)assertion=([^&]+).*", "$2");
+        assertTrue(assertion, assertion.startsWith("ey"));
+        final StringWriter trace = new StringWriter();
+        failure.printStackTrace(new PrintWriter(trace));
+        // the request is printed, so its parameters have to be masked one by one
+        assertTrue(trace.toString(), trace.toString().contains("grant_type="));
+        assertFalse(trace.toString(), trace.toString().contains(assertion));
+    }
+
+    /**
+     * A download is redirected to a signed URL that hands the content to whoever has it, so a failed
+     * download must not print it.
+     */
+    @Test
+    public void test_getFileInputStream_failedDownloadDoesNotPrintTheSignedUrl() throws Exception {
+        final List<String> urls = new ArrayList<>();
+        final Map<String, Object> params = createValidParams();
+        params.put("private_key", generatePrivateKeyPem());
+        final BoxClient client = new BoxClient() {
+            @Override
+            protected NetworkSession newNetworkSession() {
+                final NetworkSession session = super.newNetworkSession();
+                final OkHttpClient fake = httpClientOf(session).newBuilder().addInterceptor(chain -> {
+                    final String url = chain.request().url().toString();
+                    urls.add(url);
+                    final okhttp3.Response.Builder response =
+                            new okhttp3.Response.Builder().request(chain.request()).protocol(Protocol.HTTP_1_1).message("fake");
+                    final MediaType json = MediaType.get("application/json");
+                    if (url.endsWith("/oauth2/token")) {
+                        return response.code(200).body(ResponseBody.create("{\"access_token\":\"t\",\"expires_in\":3600}", json)).build();
+                    }
+                    if (url.startsWith("https://api.box.com/")) {
+                        return response.code(302)
+                                .header("Location", "https://dl.boxcloud.com/d/1/signed-path/download?sig=signed-query")
+                                .body(ResponseBody.create("", json))
+                                .build();
+                    }
+                    return response.code(403).body(ResponseBody.create("{}", json)).build();
+                }).build();
+                return session.withNetworkClient(new BoxNetworkClient(fake));
+            }
+        };
+        client.setInitParameterMap(params);
+        client.init();
+        try {
+            final CrawlingAccessException failure =
+                    Assertions.assertThrows(CrawlingAccessException.class, () -> client.getFileInputStream(new BoxFile(client, "123")));
+
+            assertTrue(urls.toString(), urls.get(urls.size() - 1).contains("signed-path"));
+            final StringWriter trace = new StringWriter();
+            failure.printStackTrace(new PrintWriter(trace));
+            assertTrue(trace.toString(), trace.toString().contains("https://dl.boxcloud.com/"));
+            assertFalse(trace.toString(), trace.toString().contains("signed-path"));
+            assertFalse(trace.toString(), trace.toString().contains("signed-query"));
+            // still the API error, with its status, for the failure URL
+            assertEquals(403, ((BoxAPIError) failure.getCause()).getResponseInfo().getStatusCode());
         } finally {
             client.close();
         }
