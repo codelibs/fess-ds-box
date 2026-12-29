@@ -946,6 +946,8 @@ public class BoxDataStore extends AbstractDataStore {
         fileMap.put(FILE_URL, url);
         fileMap.put(FILE_CONTENTS, StringUtil.EMPTY);
         putCommonItemFields(fileMap, info);
+        // present but null: without the key, the javascript engine reads file.size as the method Map.size()
+        fileMap.put(FILE_SIZE, null);
         fileMap.put(FILE_PERMISSIONS, info.getPermissions());
         fileMap.put(FILE_IS_WATERMARK, info.getIsWatermarked());
 
