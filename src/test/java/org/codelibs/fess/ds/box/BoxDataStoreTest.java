@@ -15,6 +15,12 @@
  */
 package org.codelibs.fess.ds.box;
 
+import org.codelibs.fess.mylasta.direction.FessConfig;
+import org.codelibs.fess.crawler.extractor.ExtractorBuilder;
+import org.codelibs.fess.crawler.exception.ExtractException;
+import org.codelibs.fess.crawler.entity.ExtractData;
+import java.util.function.UnaryOperator;
+import java.util.HashSet;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
 import java.io.ByteArrayInputStream;
@@ -1410,6 +1416,140 @@ public class BoxDataStoreTest extends UnitDsTestCase {
                 fail("nothing can be indexed");
             }
         }, paramMap, new HashMap<>(), new HashMap<>());
+    }
+
+    /** A broken file stays broken, so it must not fail every crawl. */
+    @Test
+    public void test_storeFile_brokenContent_isRecordedAndDoesNotMarkTheCrawlIncomplete() {
+        ComponentUtil.register(new ExtractorFactory() {
+            @Override
+            public ExtractorBuilder builder(final InputStream in, final Map<String, String> params) {
+                return new ExtractorBuilder(null, in, params) {
+                    @Override
+                    public ExtractData extract() {
+                        throw new ExtractException("Failed to extract data.", new IOException("broken file"));
+                    }
+                };
+            }
+        }, "extractorFactory");
+        for (final String name : new String[] { "broken.txt", "broken.boxnote" }) {
+            final List<String> failureUrls = new ArrayList<>();
+            final BoxDataStore.Config config = storeUnreadableContent(name, in -> in, failureUrls);
+
+            assertEquals(List.of("Box:file:1"), failureUrls);
+            assertFalse(name, config.incomplete.get());
+        }
+    }
+
+    /** The complement: a download which may succeed later does mark it. */
+    @Test
+    public void test_storeFile_downloadWhichMaySucceedLater_marksTheCrawlIncomplete() {
+        final List<String> failureUrls = new ArrayList<>();
+        final BoxDataStore.Config config = storeUnreadableContent("broken.txt", in -> {
+            throw new CrawlingAccessException("download", new IOException("reset"));
+        }, failureUrls);
+
+        assertEquals(List.of("Box:file:1"), failureUrls);
+        assertTrue(config.incomplete.get());
+    }
+
+    /** The download URL is a request to Box, which a skipped file must not need. */
+    @Test
+    public void test_storeFile_skippedFile_doesNotRequestTheDownloadUrl() {
+        final List<String> failureUrls = new ArrayList<>();
+        final DataStoreParams paramMap = new DataStoreParams();
+        paramMap.put("max_size", "0");
+        final BoxDataStore.Config config =
+                storeFile(new MockBoxClient(), new FakeBoxFile("1", "{\"type\":\"file\",\"id\":\"1\",\"name\":\"a.txt\",\"size\":1}") {
+                    @Override
+                    public URL getDownloadURL() {
+                        throw new CrawlingAccessException("must not be requested");
+                    }
+                }, paramMap, failureUrls);
+
+        assertEquals(List.of(), failureUrls);
+        assertFalse(config.incomplete.get());
+    }
+
+    /** A skipped item was not seen, so Fess must not take its documents as removed. */
+    @Test
+    public void test_storeData_itemSkippedByTheListing_theCrawlFails() {
+        final BoxClient client = new UserRootBoxClient("u1") {
+            @Override
+            public BoxFolder getFolder(final String folderId) {
+                return new BoxFolder(null, folderId);
+            }
+
+            @Override
+            public void getFiles(final BoxFolder folder, final String[] fields, final Consumer<BoxFile> fileConsumer,
+                    final Consumer<BoxFolder> folderConsumer) {
+                // nothing is listed
+            }
+
+            @Override
+            public boolean hasSkippedItems() {
+                return true;
+            }
+        };
+        final DataStoreParams paramMap = new DataStoreParams();
+        paramMap.put("root_folder_id", "100");
+
+        final DataStoreException e = assertThrows(DataStoreException.class,
+                () -> new DispatchTestBoxDataStore(client).storeData(new DataConfig(), new TestCallback() {
+                    @Override
+                    void test(final DataStoreParams p, final Map<String, Object> dataMap) {
+                    }
+                }, paramMap, new HashMap<>(), new HashMap<>()));
+
+        assertTrue(e.getMessage(), e.getMessage().contains("incomplete"));
+    }
+
+    /** Stores a file whose downloaded bytes are not readable, with both ignore settings off. */
+    private BoxDataStore.Config storeUnreadableContent(final String name, final UnaryOperator<InputStream> download,
+            final List<String> failureUrls) {
+        ComponentUtil.setFessConfig(new FessConfig.SimpleImpl() {
+            private static final long serialVersionUID = 1L;
+
+            @Override
+            public boolean isCrawlerIgnoreContentException() {
+                return false;
+            }
+        });
+        final DataStoreParams paramMap = new DataStoreParams();
+        paramMap.put("ignore_error", "false");
+        final BoxClient client = new MockBoxClient() {
+            @Override
+            public InputStream getFileInputStream(final BoxFile file) {
+                return download.apply(new ByteArrayInputStream("not a box note".getBytes(StandardCharsets.UTF_8)));
+            }
+        };
+        return storeFile(client, new FakeBoxFile("1", "{\"type\":\"file\",\"id\":\"1\",\"name\":\"" + name + "\",\"size\":1}"), paramMap,
+                failureUrls);
+    }
+
+    private BoxDataStore.Config storeFile(final BoxClient client, final BoxFile file, final DataStoreParams paramMap,
+            final List<String> failureUrls) {
+        ComponentUtil.register(new SystemHelper(), "systemHelper");
+        final CrawlerStatsHelper crawlerStatsHelper = new CrawlerStatsHelper();
+        crawlerStatsHelper.init();
+        ComponentUtil.register(crawlerStatsHelper, "crawlerStatsHelper");
+        ComponentUtil.register(new FileTypeHelper(), "fileTypeHelper");
+        ComponentUtil.register(new FailureUrlService() {
+            @Override
+            public FailureUrl store(final CrawlingConfig crawlingConfig, final String errorName, final String url, final Throwable e) {
+                failureUrls.add(url);
+                return null;
+            }
+        }, FailureUrlService.class.getCanonicalName());
+
+        final BoxDataStore.Config config = new BoxDataStore.Config(paramMap);
+        new RecordingBoxDataStore().storeFile(new DataConfig(), new TestCallback() {
+            @Override
+            void test(final DataStoreParams p, final Map<String, Object> dataMap) {
+                fail("nothing can be indexed");
+            }
+        }, config, paramMap, new HashMap<>(), new HashMap<>(), client, new BoxAclResolver(List.of(), null), new HashSet<>(), file);
+        return config;
     }
 
     /** Empty content must not replace the indexed one when the download may succeed later. */

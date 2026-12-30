@@ -550,6 +550,10 @@ public class BoxDataStore extends AbstractDataStore {
                 sleep(readInterval);
             }
         });
+        // Fess would delete the documents of the items which the listing gave up on
+        if (client.hasSkippedItems()) {
+            config.incomplete.set(true);
+        }
     }
 
     /**
@@ -765,7 +769,7 @@ public class BoxDataStore extends AbstractDataStore {
                 errorName = target.getClass().getCanonicalName();
             }
 
-            if (isTransientFailure(e)) {
+            if (!quality.contentUnreadable && isTransientFailure(e)) {
                 config.incomplete.set(true);
             }
             final FailureUrlService failureUrlService = ComponentUtil.getComponent(FailureUrlService.class);
@@ -827,9 +831,7 @@ public class BoxDataStore extends AbstractDataStore {
             final Map<String, Object> defaultDataMap, final CrawlerStatsHelper crawlerStatsHelper, final StatsKeyObject statsKey,
             final DocumentQuality quality, final BoxFile file) {
         final BoxFile.Info info = file.getInfo(config.fields);
-        final String downloadURL = file.getDownloadURL().toExternalForm();
         if (logger.isDebugEnabled()) {
-            logger.debug("downloadURL: {}", downloadURL);
             logger.debug("info: {}", info.getJson());
         }
         final String mimeType = getFileMimeType(info);
@@ -872,6 +874,12 @@ public class BoxDataStore extends AbstractDataStore {
         }
 
         final String fileType = ComponentUtil.getFileTypeHelper().get(mimeType);
+
+        // a request to Box, so it is made only for a file which is not skipped
+        final String downloadURL = file.getDownloadURL().toExternalForm();
+        if (logger.isDebugEnabled()) {
+            logger.debug("downloadURL: {}", downloadURL);
+        }
 
         fileMap.put(FILE_URL, url);
         fileMap.put(FILE_CONTENTS, getFileContents(client, file, info, downloadURL, mimeType, config.ignoreError, quality));
@@ -1079,6 +1087,11 @@ public class BoxDataStore extends AbstractDataStore {
             // empty content would replace the indexed one, so a download which may succeed later is not ignored
             final boolean retriable = !downloaded && isTransientFailure(e);
             if (retriable || !ignoreError && !ComponentUtil.getFessConfig().isCrawlerIgnoreContentException()) {
+                if (downloaded && quality != null) {
+                    // the extractor and the Box Note parser report a broken file as an IOException,
+                    // which downloading it again does not fix
+                    quality.contentUnreadable = true;
+                }
                 throw new DataStoreCrawlingException(downloadURL, "Failed to get contents: " + name, e);
             }
             if (logger.isDebugEnabled()) {
@@ -1261,6 +1274,8 @@ public class BoxDataStore extends AbstractDataStore {
 
         boolean contentDegraded = false;
         boolean aclDegraded = false;
+        /** The content was downloaded, but no text could be read from it. */
+        boolean contentUnreadable = false;
 
         boolean isDegraded() {
             return contentDegraded || aclDegraded;

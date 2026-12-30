@@ -89,8 +89,10 @@ script can never read a credential back.
 A file or folder which cannot be read is recorded in the failure URL list as `Box:file:<id>` or
 `Box:folder:<id>`. When Box answers HTTP 401, 408, 429 or 5xx, or the network fails, the request may
 succeed later, so the crawl processes everything else and then ends in failure, and Fess does not delete
-the documents of earlier crawls. A file which Box refuses, with a 403 or a 404 for example, does not fail
-the crawl, and its document is deleted like that of a removed file.
+the documents of earlier crawls. A file which Box refuses, with a 403 or a 404 for example, or whose
+downloaded content cannot be read, does not fail the crawl. An item which still answers 401 after
+`max_retry_count` attempts while folders are listed is skipped with a warning in the log, without a failure
+URL, and fails the crawl in the same way.
 
 Keeping the documents of a failed crawl needs Fess 15.11 or later. A document with an expiry date still
 expires while the failure lasts if it is not read again.

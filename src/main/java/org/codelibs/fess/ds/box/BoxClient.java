@@ -150,6 +150,12 @@ public class BoxClient extends AbstractCrawlerClient implements AutoCloseable {
      */
     protected static final String MAX_RETRY_ATTEMPTS = "max_retry_attempts";
 
+    /** The message of the SDK when the answer to a download URL request has no {@code Location} header. */
+    private static final String NO_LOCATION_MESSAGE = "No location header in response";
+
+    /** Set when {@link #getFiles} gives up on an item. */
+    private volatile boolean itemsSkipped;
+
     /** Constant for the 'file' item type in Box. */
     protected static final String ITEM_TYPE_FILE = "file";
     /** Constant for the 'folder' item type in Box. */
@@ -582,7 +588,16 @@ public class BoxClient extends AbstractCrawlerClient implements AutoCloseable {
      * @return the download URL
      */
     public URL getDownloadURL(final String fileId) {
-        final String url = connection.getDownloads().getDownloadFileUrl(fileId);
+        final String url;
+        try {
+            url = connection.getDownloads().getDownloadFileUrl(fileId);
+        } catch (final BoxSDKError e) {
+            if (NO_LOCATION_MESSAGE.equals(e.getMessage())) {
+                // 202 Accepted after the SDK's retries: not available yet, as in download()
+                throw new CrawlingAccessException("The content of " + fileId + " is not available yet.", new IOException(e.getMessage()));
+            }
+            throw e;
+        }
         try {
             return URI.create(url).toURL();
         } catch (final IllegalArgumentException | MalformedURLException e) {
@@ -742,7 +757,18 @@ public class BoxClient extends AbstractCrawlerClient implements AutoCloseable {
                 sleepForRetry();
             }
             logger.warn("Skipped {} after {} attempt(s): every attempt was rejected with 401 (Unauthorized).", info.getID(), maxRetryCount);
+            itemsSkipped = true;
         });
+    }
+
+    /**
+     * Whether {@link #getFiles} gave up on an item which kept answering {@code 401}, so that the crawl
+     * did not see everything.
+     *
+     * @return true if an item was skipped
+     */
+    public boolean hasSkippedItems() {
+        return itemsSkipped;
     }
 
     /** Returns whether Box answered {@code 401}, directly or as a cause of the exception. */
