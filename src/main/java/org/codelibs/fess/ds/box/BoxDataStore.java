@@ -359,7 +359,7 @@ public class BoxDataStore extends AbstractDataStore {
         // Fess keeps the documents of the previous crawls only when storeData does not return normally.
         if (config.incomplete.get()) {
             throw new DataStoreException("Some files or folders could not be read from Box, so the crawl is incomplete. "
-                    + "See the failure URLs of this data config.");
+                    + "See the failure URLs of this data config or the crawler log.");
         }
     }
 
