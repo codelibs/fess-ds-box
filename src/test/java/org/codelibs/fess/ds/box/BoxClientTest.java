@@ -740,6 +740,7 @@ public class BoxClientTest extends UnitDsTestCase {
         // Only between attempts: the last failure has no attempt after it to prepare for.
         assertEquals("the connection must be rebuilt between attempts, not after the last one", 2, client.reconnects);
         assertEquals("every retry must be preceded by a wait", 2, client.sleeps);
+        assertTrue("the crawl must learn that an item was not seen", client.hasSkippedItems());
         assertEquals("giving up must be logged exactly once", 1, warnings.size());
         assertTrue("the warning must name the item that was skipped: " + warnings, warnings.get(0).contains("f1"));
     }
@@ -1123,7 +1124,12 @@ public class BoxClientTest extends UnitDsTestCase {
      * answers with the given status and no body.
      */
     private BoxClient redirectingClient(final String location, final int downloadStatus) throws Exception {
+        return answeringClient(302, location, downloadStatus);
+    }
+
+    private BoxClient answeringClient(final int apiStatus, final String location, final int downloadStatus) throws Exception {
         final Map<String, Object> params = createValidParams();
+        params.put("max_retry_attempts", "0");
         params.put("private_key", generatePrivateKeyPem());
         final BoxClient client = new BoxClient() {
             @Override
@@ -1138,7 +1144,10 @@ public class BoxClientTest extends UnitDsTestCase {
                         return response.code(200).body(ResponseBody.create("{\"access_token\":\"t\",\"expires_in\":3600}", json)).build();
                     }
                     if (url.startsWith("https://api.box.com/")) {
-                        return response.code(302).header("Location", location).body(ResponseBody.create("", json)).build();
+                        if (location != null) {
+                            response.header("Location", location);
+                        }
+                        return response.code(apiStatus).body(ResponseBody.create("", json)).build();
                     }
                     return response.code(downloadStatus).body(ResponseBody.create("{}", json)).build();
                 }).build();
@@ -1202,6 +1211,21 @@ public class BoxClientTest extends UnitDsTestCase {
 
             final String trace = printed(failure);
             assertTrue(trace, trace.contains("Illegal character in path at index"));
+        } finally {
+            client.close();
+        }
+    }
+
+    /** Box answers 202 without a Location while it prepares the content. */
+    @Test
+    public void test_getDownloadURL_contentNotAvailableYetMaySucceedLater() throws Exception {
+        final BoxClient client = answeringClient(202, null, 200);
+        try {
+            final CrawlingAccessException failure =
+                    Assertions.assertThrows(CrawlingAccessException.class, () -> client.getDownloadURL("123"));
+
+            assertTrue(failure.getMessage(), failure.getMessage().contains("not available yet"));
+            assertTrue(BoxDataStore.isTransientFailure(failure));
         } finally {
             client.close();
         }
