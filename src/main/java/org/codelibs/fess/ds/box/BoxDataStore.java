@@ -30,10 +30,12 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 import java.util.stream.StreamSupport;
 
+import org.apache.commons.lang3.exception.ExceptionUtils;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.codelibs.core.exception.InterruptedRuntimeException;
@@ -62,6 +64,8 @@ import org.codelibs.fess.helper.PermissionHelper;
 import org.codelibs.fess.opensearch.config.exentity.DataConfig;
 import org.codelibs.fess.util.ComponentUtil;
 import org.lastaflute.di.core.exception.ComponentNotFoundException;
+
+import com.box.sdkgen.box.errors.BoxAPIError;
 
 /**
  * A data store implementation for crawling files and folders from Box.
@@ -351,6 +355,11 @@ public class BoxDataStore extends AbstractDataStore {
             } else {
                 crawlUserFolders(dataConfig, callback, config, paramMap, scriptMap, defaultDataMap, client);
             }
+        }
+        // Fess keeps the documents of the previous crawls only when storeData does not return normally.
+        if (config.incomplete.get()) {
+            throw new DataStoreException("Some files or folders could not be read from Box, so the crawl is incomplete. "
+                    + "See the failure URLs of this data config.");
         }
     }
 
@@ -689,9 +698,9 @@ public class BoxDataStore extends AbstractDataStore {
      * @param itemKey The dedup claim held in {@code crawledIds}, from {@link #itemKey}.
      * @param mapBuilder Builds the item's data map, or signals a skip by returning {@code null}.
      */
-    protected void storeItem(final DataConfig dataConfig, final IndexUpdateCallback callback, final DataStoreParams paramMap,
-            final Map<String, String> scriptMap, final Map<String, Object> defaultDataMap, final Set<String> crawledIds,
-            final String itemId, final String itemKey, final ItemMapBuilder mapBuilder) {
+    protected void storeItem(final DataConfig dataConfig, final IndexUpdateCallback callback, final Config config,
+            final DataStoreParams paramMap, final Map<String, String> scriptMap, final Map<String, Object> defaultDataMap,
+            final Set<String> crawledIds, final String itemId, final String itemKey, final ItemMapBuilder mapBuilder) {
         final CrawlerStatsHelper crawlerStatsHelper = ComponentUtil.getCrawlerStatsHelper();
         final Map<String, Object> dataMap = new HashMap<>(defaultDataMap);
         final StatsKeyObject statsKey = new StatsKeyObject(itemId);
@@ -756,14 +765,21 @@ public class BoxDataStore extends AbstractDataStore {
                 errorName = target.getClass().getCanonicalName();
             }
 
+            if (isTransientFailure(e)) {
+                config.incomplete.set(true);
+            }
             final FailureUrlService failureUrlService = ComponentUtil.getComponent(FailureUrlService.class);
-            failureUrlService.store(dataConfig, errorName, "", target);
+            // FailureUrlService does not accept an empty URL
+            failureUrlService.store(dataConfig, errorName, getName() + ":" + itemKey, target);
             crawlerStatsHelper.record(statsKey, StatsAction.ACCESS_EXCEPTION);
         } catch (final Throwable t) {
             releaseCrawled(crawledIds, itemKey);
             logger.warn("Crawling Access Exception at : {}", itemKey, t);
+            if (isTransientFailure(t)) {
+                config.incomplete.set(true);
+            }
             final FailureUrlService failureUrlService = ComponentUtil.getComponent(FailureUrlService.class);
-            failureUrlService.store(dataConfig, t.getClass().getCanonicalName(), "", t);
+            failureUrlService.store(dataConfig, t.getClass().getCanonicalName(), getName() + ":" + itemKey, t);
             crawlerStatsHelper.record(statsKey, StatsAction.EXCEPTION);
         } finally {
             crawlerStatsHelper.done(statsKey);
@@ -787,7 +803,7 @@ public class BoxDataStore extends AbstractDataStore {
     protected void storeFile(final DataConfig dataConfig, final IndexUpdateCallback callback, final Config config,
             final DataStoreParams paramMap, final Map<String, String> scriptMap, final Map<String, Object> defaultDataMap,
             final BoxClient client, final BoxAclResolver aclResolver, final Set<String> crawledIds, final BoxFile file) {
-        storeItem(dataConfig, callback, paramMap, scriptMap, defaultDataMap, crawledIds, file.getID(),
+        storeItem(dataConfig, callback, config, paramMap, scriptMap, defaultDataMap, crawledIds, file.getID(),
                 itemKey(BoxClient.ITEM_TYPE_FILE, file.getID()), (crawlerStatsHelper, statsKey, quality) -> buildFileMap(config, client,
                         aclResolver, defaultDataMap, crawlerStatsHelper, statsKey, quality, file));
     }
@@ -900,7 +916,7 @@ public class BoxDataStore extends AbstractDataStore {
     protected void storeFolder(final DataConfig dataConfig, final IndexUpdateCallback callback, final Config config,
             final DataStoreParams paramMap, final Map<String, String> scriptMap, final Map<String, Object> defaultDataMap,
             final BoxClient client, final BoxAclResolver aclResolver, final Set<String> crawledIds, final BoxFolder folder) {
-        storeItem(dataConfig, callback, paramMap, scriptMap, defaultDataMap, crawledIds, folder.getID(),
+        storeItem(dataConfig, callback, config, paramMap, scriptMap, defaultDataMap, crawledIds, folder.getID(),
                 itemKey(BoxClient.ITEM_TYPE_FOLDER, folder.getID()),
                 (crawlerStatsHelper, statsKey, quality) -> buildFolderMap(config, client, aclResolver, defaultDataMap, quality, folder));
     }
@@ -1047,7 +1063,9 @@ public class BoxDataStore extends AbstractDataStore {
     protected String getFileContents(final BoxClient client, final BoxFile file, final BoxFile.Info info, final String downloadURL,
             final String mimeType, final boolean ignoreError, final DocumentQuality quality) {
         final String name = info.getName();
+        boolean downloaded = false;
         try (final InputStream in = client.getFileInputStream(file)) {
+            downloaded = true;
             if ("boxnote".equals(ResourceUtil.getExtension(name))) {
                 return getBoxNoteContents(in);
             }
@@ -1058,7 +1076,9 @@ public class BoxDataStore extends AbstractDataStore {
                     .extract()
                     .getContent();
         } catch (final Exception e) {
-            if (!ignoreError && !ComponentUtil.getFessConfig().isCrawlerIgnoreContentException()) {
+            // empty content would replace the indexed one, so a download which may succeed later is not ignored
+            final boolean retriable = !downloaded && isTransientFailure(e);
+            if (retriable || !ignoreError && !ComponentUtil.getFessConfig().isCrawlerIgnoreContentException()) {
                 throw new DataStoreCrawlingException(downloadURL, "Failed to get contents: " + name, e);
             }
             if (logger.isDebugEnabled()) {
@@ -1071,6 +1091,27 @@ public class BoxDataStore extends AbstractDataStore {
             }
             return StringUtil.EMPTY;
         }
+    }
+
+    /**
+     * Whether a failed request may succeed later: Box answered {@code 401}, {@code 408}, {@code 429} or
+     * {@code 5xx}, or the network failed. Any other answer, such as {@code 403} or {@code 404}, is not
+     * such a failure.
+     *
+     * @param e why the request failed
+     * @return true if the request may succeed later
+     */
+    protected static boolean isTransientFailure(final Throwable e) {
+        for (final Throwable cause : ExceptionUtils.getThrowableList(e)) {
+            if (cause instanceof final BoxAPIError error) {
+                final int status = error.getResponseInfo().getStatusCode();
+                return status >= 500 || status == 401 || status == 408 || status == 429;
+            }
+            if (cause instanceof IOException) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /**
@@ -1240,6 +1281,8 @@ public class BoxDataStore extends AbstractDataStore {
         final List<String> defaultPermissions;
         final String companySharedLinkRole;
         final long awaitTimeout;
+        /** Set when something could not be read for now, so that the crawl fails. */
+        final AtomicBoolean incomplete = new AtomicBoolean();
 
         /**
          * Constructs a new Config instance from the given parameters.

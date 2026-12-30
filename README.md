@@ -59,7 +59,7 @@ script can never read a credential back.
 | `fields` | *(built-in list)* | Comma-separated Box API fields requested for each file. Box returns only the fields it is explicitly asked for once a list is supplied, so an override must still cover everything the scripts below use. This list applies to a file's own document only: listing a folder's children always requests a minimal fixed list (the listing's results are discarded and re-fetched), and a folder's own document (see `ignore_folder`) always requests its own fixed, folder-appropriate list. |
 | `max_size` | `10000000` (~10MB) | Files larger than this many bytes are skipped rather than indexed. |
 | `ignore_folder` | `true` | When `true`, only files are indexed, as before. When `false`, every descendant folder is indexed as its own document too - see [Behaviour changes](#behaviour-changes-in-this-release). |
-| `ignore_error` | `true` | When `true`, a content-extraction failure indexes the document with empty content instead of failing the crawl. |
+| `ignore_error` | `true` | When `true`, a content-extraction failure indexes the document with empty content instead of failing the crawl. A download which may succeed later is not covered; see [Files which cannot be read](#files-which-cannot-be-read). |
 | `supported_mimetypes` | `.*` | Comma-separated regular expressions; a file whose resolved MIME type matches none of them is skipped. |
 | `include_pattern` | *(none)* | Regular expression a file or folder's path must match to be indexed - see [Behaviour changes](#behaviour-changes-in-this-release) for what the path looks like. |
 | `exclude_pattern` | *(none)* | Regular expression a file or folder's path must not match. |
@@ -83,6 +83,17 @@ script can never read a credential back.
 | `read_timeout` | `0` | Read timeout in milliseconds. `0` means no timeout. |
 | `max_retry_attempts` | `5` | Retries the Box SDK performs itself for `429` and `5xx` responses, with backoff that honours `Retry-After`. A different layer from `max_retry_count` below. |
 | `max_retry_count` | `10` | A separate, plugin-level retry loop that retries only `401` responses by rebuilding the connection. |
+
+#### Files which cannot be read
+
+A file or folder which cannot be read is recorded in the failure URL list as `Box:file:<id>` or
+`Box:folder:<id>`. When Box answers HTTP 401, 408, 429 or 5xx, or the network fails, the request may
+succeed later, so the crawl processes everything else and then ends in failure, and Fess does not delete
+the documents of earlier crawls. A file which Box refuses, with a 403 or a 404 for example, does not fail
+the crawl, and its document is deleted like that of a removed file.
+
+Keeping the documents of a failed crawl needs Fess 15.11 or later. A document with an expiry date still
+expires while the failure lasts if it is not read again.
 
 ### Scripts
 

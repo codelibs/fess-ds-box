@@ -60,6 +60,7 @@ import org.codelibs.fess.ds.box.model.BoxItem;
 import org.codelibs.fess.ds.box.model.BoxUser;
 import org.codelibs.fess.ds.callback.IndexUpdateCallback;
 import org.codelibs.fess.entity.DataStoreParams;
+import org.codelibs.fess.exception.DataStoreCrawlingException;
 import org.codelibs.fess.exception.DataStoreException;
 import org.codelibs.fess.helper.CrawlerStatsHelper;
 import org.codelibs.fess.helper.CrawlerStatsHelper.StatsKeyObject;
@@ -1056,9 +1057,9 @@ public class BoxDataStoreTest extends UnitDsTestCase {
             final List<String> warnings = new ArrayList<>();
             final BoxClientTest.CapturingAppender appender = BoxClientTest.CapturingAppender.attachTo(BoxDataStore.class, warnings);
             try {
-                dataStore.storeItem(new DataConfig(), callback, new DataStoreParams(), new HashMap<>(), Map.of("content", "SECRET-MARKER"),
-                        ConcurrentHashMap.newKeySet(), "12345", BoxDataStore.itemKey(BoxClient.ITEM_TYPE_FILE, "12345"),
-                        (helper, statsKey, quality) -> new HashMap<>());
+                dataStore.storeItem(new DataConfig(), callback, new BoxDataStore.Config(new DataStoreParams()), new DataStoreParams(),
+                        new HashMap<>(), Map.of("content", "SECRET-MARKER"), ConcurrentHashMap.newKeySet(), "12345",
+                        BoxDataStore.itemKey(BoxClient.ITEM_TYPE_FILE, "12345"), (helper, statsKey, quality) -> new HashMap<>());
             } finally {
                 appender.detach();
             }
@@ -1341,6 +1342,91 @@ public class BoxDataStoreTest extends UnitDsTestCase {
         assertTrue(e.getMessage(), e.getMessage().contains("1 user(s)"));
         assertEquals("the users before and after the failing one must be indexed", List.of("u1.txt", "u3.txt"), indexed);
         assertEquals(List.of("Box:user:u2"), failureUrls);
+    }
+
+    // --- storeData: a file which cannot be read ---
+
+    @Test
+    public void test_storeData_fileWhichCannotBeReadForNow_isRecordedAndTheCrawlFails() {
+        for (final int status : new int[] { 500, 429, 401 }) {
+            final List<String> failureUrls = new ArrayList<>();
+            final DataStoreException e = assertThrows(DataStoreException.class, () -> crawlOneUnreadableFile(status, failureUrls));
+
+            assertTrue(e.getMessage(), e.getMessage().contains("incomplete"));
+            assertEquals(List.of("Box:file:file-u1"), failureUrls);
+        }
+    }
+
+    /** A file which Box refuses is left out, as one which was deleted. */
+    @Test
+    public void test_storeData_refusedFile_isRecordedAndTheCrawlSucceeds() {
+        for (final int status : new int[] { 403, 404 }) {
+            final List<String> failureUrls = new ArrayList<>();
+
+            crawlOneUnreadableFile(status, failureUrls);
+
+            assertEquals(List.of("Box:file:file-u1"), failureUrls);
+        }
+    }
+
+    /** Crawls one folder whose only file is answered with the given status. */
+    private void crawlOneUnreadableFile(final int status, final List<String> failureUrls) {
+        ComponentUtil.register(new SystemHelper(), "systemHelper");
+        final CrawlerStatsHelper crawlerStatsHelper = new CrawlerStatsHelper();
+        crawlerStatsHelper.init();
+        ComponentUtil.register(crawlerStatsHelper, "crawlerStatsHelper");
+        ComponentUtil.register(new FailureUrlService() {
+            @Override
+            public FailureUrl store(final CrawlingConfig crawlingConfig, final String errorName, final String url, final Throwable e) {
+                failureUrls.add(url);
+                return null;
+            }
+        }, FailureUrlService.class.getCanonicalName());
+        final BoxClient client = new UserRootBoxClient("u1") {
+            @Override
+            public BoxFolder getFolder(final String folderId) {
+                return new BoxFolder(null, folderId);
+            }
+
+            @Override
+            public void getFiles(final BoxFolder folder, final String[] fields, final Consumer<BoxFile> fileConsumer,
+                    final Consumer<BoxFolder> folderConsumer) {
+                fileConsumer.accept(new BoxFile(null, "file-u1") {
+                    @Override
+                    public BoxFile.Info getInfo(final String... infoFields) {
+                        throw new BoxAPIError("simulated failure",
+                                new RequestInfo("GET", "https://api.box.com/2.0/files/1", Map.of(), Map.of()),
+                                new ResponseInfo(status, Map.of()));
+                    }
+                });
+            }
+        };
+        final DataStoreParams paramMap = new DataStoreParams();
+        paramMap.put("root_folder_id", "100");
+
+        new DispatchTestBoxDataStore(client).storeData(new DataConfig(), new TestCallback() {
+            @Override
+            void test(final DataStoreParams p, final Map<String, Object> dataMap) {
+                fail("nothing can be indexed");
+            }
+        }, paramMap, new HashMap<>(), new HashMap<>());
+    }
+
+    /** Empty content must not replace the indexed one when the download may succeed later. */
+    @Test
+    public void test_getFileContents_downloadWhichMaySucceedLater_isNotIgnored() {
+        final BoxFile file = new BoxFile(null, "file-1");
+        final BoxFile.Info info = file.new Info("{\"name\":\"test.txt\"}");
+        final BoxClient client = new ThrowingContentBoxClient() {
+            @Override
+            public InputStream getFileInputStream(final BoxFile boxFile) {
+                throw new CrawlingAccessException("download", new BoxAPIError("simulated failure",
+                        new RequestInfo("GET", "https://dl.boxcloud.com/d/1", Map.of(), Map.of()), new ResponseInfo(500, Map.of())));
+            }
+        };
+
+        assertThrows(DataStoreCrawlingException.class, () -> dataStore.getFileContents(client, file, info,
+                "https://app.box.com/download/file-1", "text/plain", true, new BoxDataStore.DocumentQuality()));
     }
 
     // --- storeData: the workers must finish for the crawl to succeed ---
